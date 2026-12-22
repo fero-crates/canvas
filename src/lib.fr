@@ -1,0 +1,90 @@
+//! Cross-platform, GPU-accelerated 2D vector graphics, charts, and HUD drawing library
+//! inspired by HTML5 Canvas 2D — built natively on [`gpu`], [`math`], [`image`], [`font`], and
+//! [`text`].
+//!
+//! # Quick Start
+//! ```fero,no_run
+//! use canvas::prelude::*;
+//!
+//! // Record 2D vector art, rounded cards, gradients, and charts in immediate mode:
+//! let mut ctx = Canvas::new(1280.0, 800.0);
+//! ctx.draw_shadow(
+//!     Rect::new(40.0, 40.0, 320.0, 180.0),
+//!     14.0,
+//!     18.0,
+//!     Color::rgba(0.0, 0.0, 0.0, 0.45),
+//! );
+//! ctx.fill_round_rect(
+//!     Rect::new(40.0, 40.0, 320.0, 180.0),
+//!     14.0,
+//!     Paint::linear_gradient(
+//!         40.0,
+//!         40.0,
+//!         360.0,
+//!         220.0,
+//!         Color::hex(0x162038),
+//!         Color::hex(0x0E1526),
+//!     ),
+//! );
+//! ctx.stroke_round_rect(
+//!     Rect::new(40.0, 40.0, 320.0, 180.0),
+//!     14.0,
+//!     Paint::color(Color::CYAN.with_alpha(0.45)),
+//!     1.5,
+//! );
+//! ctx.draw_text("GAME TELEMETRY", 60.0, 62.0, 18.0, Color::WHITE);
+//!
+//! // Then upload & render in exact painter's order on top of any `gpu::RenderPass`:
+//! // renderer.prepare(&device, &queue, &ctx, scale_factor).unwrap();
+//! // renderer.render(&mut rpass);
+//! ```
+//!
+//! # Feature Flags
+//! - `gpu` (default): Enables [`CanvasRenderer`] backed by `gpu` (Metal, Direct3D 12, Vulkan,
+//!   WebGPU).
+//! - `text` (default): Enables HiDPI TrueType/OpenType GPU text rendering via `font` +
+//!   `text::GlyphAtlas` (implies `font` and `gpu`).
+//! - `software`: Enables the pure-CPU [`SoftwareRenderer`] rasterizing any [`Canvas`] directly into
+//!   an [`image::Image`] with zero GPU requirement.
+//! - `font`: Enables CPU TrueType font loading, [`Canvas::draw_text_layout`], and text rendering
+//!   for [`SoftwareRenderer`] without requiring `gpu`.
+
+#![deny(missing_docs)]
+
+mod canvas;
+mod error;
+mod paint;
+mod path;
+#[cfg(feature = "gpu")]
+mod renderer;
+#[cfg(feature = "software")]
+mod software;
+mod tess;
+
+/// Ready-to-use game and telemetry charts (line/area, bar, donut/pie, and RPG radar charts).
+pub mod chart;
+
+pub use canvas::Canvas;
+pub use error::{CanvasError, CanvasResult};
+pub use paint::{
+    BlendMode, Color, ColorStop, FillRule, ImageId, LineCap, LineJoin, Paint, Rect, RepeatMode,
+    ShadowStyle, StrokeStyle, TextAlign, TextBaseline, Transform2D,
+};
+pub use path::Path;
+#[cfg(feature = "gpu")]
+pub use renderer::CanvasRenderer;
+#[cfg(feature = "software")]
+pub use software::SoftwareRenderer;
+
+/// Curated imports for 2D vector graphics, charts, and HUD drawing.
+pub mod prelude {
+    #[cfg(feature = "gpu")]
+    pub use crate::CanvasRenderer;
+    #[cfg(feature = "software")]
+    pub use crate::SoftwareRenderer;
+    pub use crate::{
+        BlendMode, Canvas, CanvasError, CanvasResult, Color, ColorStop, FillRule, ImageId, LineCap,
+        LineJoin, Paint, Path, Rect, RepeatMode, ShadowStyle, StrokeStyle, TextAlign, TextBaseline,
+        Transform2D,
+    };
+}

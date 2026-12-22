@@ -1,0 +1,30 @@
+//! Error types returned by 2D canvas rendering and resource upload operations.
+
+use std::fmt;
+
+/// Convenient result alias for fallible canvas operations.
+pub type CanvasResult<T> = Result<T, CanvasError>;
+
+/// Errors produced during canvas GPU initialization, texture upload, or rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CanvasError {
+    /// Underlying GPU device, shader, buffer, or texture error.
+    Gpu(String),
+    /// Invalid image, font, or geometry parameter.
+    InvalidParameter(String),
+    /// Referenced image handle was not registered with the renderer.
+    InvalidImage(u32),
+    /// Requested capability requires an optional crate feature (such as `gpu` or `text`).
+    Unsupported(String),
+}
+
+impl fmt::Display for CanvasError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CanvasError::Gpu(msg) => write!(f, "canvas GPU error: {}", msg),
+            CanvasError::InvalidParameter(msg) => write!(f, "invalid canvas parameter: {}", msg),
+            CanvasError::InvalidImage(id) => write!(f, "unknown canvas image id {}", id),
+            CanvasError::Unsupported(msg) => write!(f, "unsupported canvas feature: {}", msg),
+        }
+    }
+}

@@ -1,0 +1,880 @@
+//! 2D vector path tessellator: concave polygon ear-clipping triangulation and
+//! anti-aliased stroke expansion (caps, joins, and dash patterns).
+
+use math::Vec2;
+
+use crate::{
+    paint::{FillRule, LineCap, LineJoin, Paint, Rect, StrokeStyle},
+    path::{Subpath, polygon_winding},
+};
+
+/// GPU-ready 2D vector vertex emitted by the tessellator (48 bytes).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PathVertex {
+    pub(crate) pos: [f32; 2],
+    /// `edge[0]` in `[-1, 1]` is cross-stroke signed distance; `edge[1]` is AA fringe fraction
+    /// (`0.0` = solid fill).
+    pub(crate) edge: [f32; 2],
+    pub(crate) color: [f32; 4],
+    pub(crate) clip: [f32; 4],
+}
+
+impl PathVertex {
+    pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
+        for v in [
+            self.pos[0],
+            self.pos[1],
+            self.edge[0],
+            self.edge[1],
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.color[3],
+            self.clip[0],
+            self.clip[1],
+            self.clip[2],
+            self.clip[3],
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn clip_arr(clip: Rect) -> [f32; 4] {
+    [clip.x, clip.y, clip.right(), clip.bottom()]
+}
+
+#[inline]
+fn cross2(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn signed_area(pts: &[Vec2]) -> f32 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum * 0.5
+}
+
+fn point_in_tri(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let c1 = cross2(a, b, p);
+    let c2 = cross2(b, c, p);
+    let c3 = cross2(c, a, p);
+    c1 >= -1e-4 && c2 >= -1e-4 && c3 >= -1e-4
+}
+
+/// Triangulates filled subpaths (including arbitrary concave polygons and nested holes)
+/// via hole-bridging + ear-clipping according to `rule`.
+pub(crate) fn tessellate_fill(
+    subpaths: &[Subpath],
+    rule: FillRule,
+    paint: &Paint,
+    global_alpha: f32,
+    clip: Rect,
+    out: &mut Vec<PathVertex>,
+) {
+    let clip_v = clip_arr(clip);
+    let mut contours: Vec<(Vec<Vec2>, f32)> = Vec::new();
+
+    for sp in subpaths.iter() {
+        let poly = clean_polygon(&sp.points);
+        if poly.len() < 3 {
+            continue;
+        }
+        let area = signed_area(&poly);
+        if area.abs() < 1e-5 {
+            continue;
+        }
+        contours.push((poly, area));
+    }
+
+    if contours.is_empty() {
+        return;
+    }
+
+    if contours.len() == 1 {
+        let (mut poly, area) = contours.pop().unwrap();
+        if area < 0.0 {
+            poly.reverse();
+        }
+        ear_clip_polygon(&poly, paint, global_alpha, clip_v, out);
+        return;
+    }
+
+    let n = contours.len();
+    // Classify each contour as: 0 = outer solid, 1 = hole, 2 = redundant interior
+    let mut kind: Vec<u8> = vec![0u8; n];
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+
+    for i in 0..n {
+        let sample_pt = contours[i].0[0];
+        let area_i = contours[i].1;
+        let abs_i = area_i.abs();
+        let mut depth = 0usize;
+        let mut enclosing_wn = 0i32;
+
+        for j in 0..n {
+            if i == j || contours[j].1.abs() <= abs_i {
+                continue;
+            }
+            let w = polygon_winding(&contours[j].0, sample_pt);
+            if w != 0 {
+                depth += 1;
+                enclosing_wn += w;
+            }
+        }
+
+        match rule {
+            FillRule::EvenOdd => {
+                kind[i] = if (depth & 1) == 1 { 1 } else { 0 };
+            }
+            FillRule::NonZero => {
+                let self_w = if area_i > 0.0 { 1 } else { -1 };
+                let inside_wn = enclosing_wn + self_w;
+                if enclosing_wn == 0 {
+                    kind[i] = 0;
+                } else if inside_wn == 0 {
+                    kind[i] = 1;
+                } else {
+                    kind[i] = 2;
+                }
+            }
+        }
+    }
+
+    // Assign each hole to its smallest enclosing outer solid contour
+    for i in 0..n {
+        if kind[i] != 1 {
+            continue;
+        }
+        let sample_pt = contours[i].0[0];
+        let abs_i = contours[i].1.abs();
+        let mut best_parent: Option<usize> = None;
+        let mut best_area = f32::INFINITY;
+
+        for j in 0..n {
+            if kind[j] != 0 || i == j {
+                continue;
+            }
+            let abs_j = contours[j].1.abs();
+            if abs_j > abs_i && abs_j < best_area && polygon_winding(&contours[j].0, sample_pt) != 0
+            {
+                best_area = abs_j;
+                best_parent = Some(j);
+            }
+        }
+        parent[i] = best_parent;
+    }
+
+    // Bridge each outer contour's holes and triangulate
+    for i in 0..n {
+        if kind[i] != 0 {
+            continue;
+        }
+        let mut outer = contours[i].0.clone();
+        if contours[i].1 < 0.0 {
+            outer.reverse();
+        }
+
+        let mut holes: Vec<(f32, usize, Vec<Vec2>)> = Vec::new();
+        for h in 0..n {
+            if parent[h] != Some(i) {
+                continue;
+            }
+            let mut hpts = contours[h].0.clone();
+            if contours[h].1 > 0.0 {
+                hpts.reverse();
+            }
+            let rm = rightmost_vertex(&hpts);
+            holes.push((hpts[rm].x, rm, hpts));
+        }
+
+        // Sort holes descending by rightmost X so earlier bridges stay clear of remaining holes
+        holes.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, rm_idx, hole) in holes.into_iter() {
+            outer = bridge_hole(outer, &hole, rm_idx);
+        }
+
+        ear_clip_polygon(&outer, paint, global_alpha, clip_v, out);
+    }
+}
+
+fn clean_polygon(pts: &[Vec2]) -> Vec<Vec2> {
+    let mut poly: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for &p in pts.iter() {
+        if poly.is_empty() {
+            poly.push(p);
+        } else {
+            let prev = poly[poly.len() - 1];
+            let dx = p.x - prev.x;
+            let dy = p.y - prev.y;
+            if dx * dx + dy * dy > 1e-4 {
+                poly.push(p);
+            }
+        }
+    }
+    if poly.len() >= 2 {
+        let first = poly[0];
+        let last = poly[poly.len() - 1];
+        let dx = first.x - last.x;
+        let dy = first.y - last.y;
+        if dx * dx + dy * dy <= 1e-4 {
+            poly.pop();
+        }
+    }
+    poly
+}
+
+fn rightmost_vertex(pts: &[Vec2]) -> usize {
+    let mut best = 0usize;
+    for i in 1..pts.len() {
+        if pts[i].x > pts[best].x || (pts[i].x == pts[best].x && pts[i].y > pts[best].y) {
+            best = i;
+        }
+    }
+    best
+}
+
+fn same_pt(a: Vec2, b: Vec2) -> bool {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    dx * dx + dy * dy < 1e-6
+}
+
+fn bridge_hole(outer: Vec<Vec2>, hole: &[Vec2], rm_idx: usize) -> Vec<Vec2> {
+    let m = hole[rm_idx];
+    let on = outer.len();
+    if on < 3 || hole.len() < 3 {
+        return outer;
+    }
+
+    // Cast a horizontal ray +X from M to find the closest intersecting outer edge
+    let mut best_x = f32::INFINITY;
+    let mut best_edge = 0usize;
+    let mut found = false;
+
+    for i in 0..on {
+        let a = outer[i];
+        let b = outer[(i + 1) % on];
+        if (a.y <= m.y && b.y > m.y) || (b.y <= m.y && a.y > m.y) {
+            let t = (m.y - a.y) / (b.y - a.y);
+            let ix = a.x + t * (b.x - a.x);
+            if ix >= m.x - 1e-4 && ix < best_x {
+                best_x = ix;
+                best_edge = i;
+                found = true;
+            }
+        }
+    }
+
+    let mut bridge_idx = if found {
+        let a_idx = best_edge;
+        let b_idx = (best_edge + 1) % on;
+        let a = outer[a_idx];
+        let b = outer[b_idx];
+        let p_idx = if a.x >= b.x { a_idx } else { b_idx };
+        let p = outer[p_idx];
+        let inter = Vec2::new(best_x, m.y);
+
+        // Eberly's visibility check: if any reflex vertex of outer lies inside (M, I, P),
+        // pick the one minimizing the angle with +X.
+        let mut chosen = p_idx;
+        let mut best_tan = f32::INFINITY;
+        let mut best_d2 = f32::INFINITY;
+        let tri_area = cross2(m, inter, p);
+        let (ta, tb, tc) = if tri_area >= 0.0 {
+            (m, inter, p)
+        } else {
+            (m, p, inter)
+        };
+
+        for k in 0..on {
+            if k == p_idx {
+                continue;
+            }
+            let r = outer[k];
+            let prev = outer[(k + on - 1) % on];
+            let next = outer[(k + 1) % on];
+            if cross2(prev, r, next) >= 0.0 {
+                continue;
+            }
+            if r.x < m.x - 1e-4 || same_pt(r, m) || same_pt(r, p) {
+                continue;
+            }
+            if point_in_tri(r, ta, tb, tc) {
+                let dx = (r.x - m.x).max(1e-6);
+                let dy = (r.y - m.y).abs();
+                let tan_v = dy / dx;
+                let d2 = dx * dx + dy * dy;
+                if tan_v < best_tan - 1e-5 || ((tan_v - best_tan).abs() <= 1e-5 && d2 < best_d2) {
+                    best_tan = tan_v;
+                    best_d2 = d2;
+                    chosen = k;
+                }
+            }
+        }
+        chosen
+    } else {
+        // Fallback: closest outer vertex
+        let mut best = 0usize;
+        let mut best_d2 = f32::INFINITY;
+        for (i, &p) in outer.iter().enumerate() {
+            let dx = p.x - m.x;
+            let dy = p.y - m.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = i;
+            }
+        }
+        best
+    };
+
+    if bridge_idx >= on {
+        bridge_idx = 0;
+    }
+
+    let hn = hole.len();
+    let mut merged: Vec<Vec2> = Vec::with_capacity(on + hn + 2);
+    for i in 0..=bridge_idx {
+        merged.push(outer[i]);
+    }
+    for k in 0..=hn {
+        merged.push(hole[(rm_idx + k) % hn]);
+    }
+    for i in bridge_idx..on {
+        merged.push(outer[i]);
+    }
+    merged
+}
+
+fn ear_clip_polygon(
+    poly: &[Vec2],
+    paint: &Paint,
+    global_alpha: f32,
+    clip_v: [f32; 4],
+    out: &mut Vec<PathVertex>,
+) {
+    if poly.len() < 3 {
+        return;
+    }
+    let mut indices: Vec<usize> = (0..poly.len()).collect();
+    let mut guard = indices.len() * indices.len() + 8;
+
+    while indices.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = indices.len();
+        let mut clipped = false;
+
+        for i in 0..m {
+            let ia = indices[(i + m - 1) % m];
+            let ib = indices[i];
+            let ic = indices[(i + 1) % m];
+            let a = poly[ia];
+            let b = poly[ib];
+            let c = poly[ic];
+
+            if cross2(a, b, c) <= 1e-5 {
+                continue;
+            }
+
+            let mut contains_other = false;
+            for j in 0..m {
+                let idx = indices[j];
+                if idx == ia || idx == ib || idx == ic {
+                    continue;
+                }
+                let pt = poly[idx];
+                if same_pt(pt, a) || same_pt(pt, b) || same_pt(pt, c) {
+                    continue;
+                }
+                if point_in_tri(pt, a, b, c) {
+                    contains_other = true;
+                    break;
+                }
+            }
+
+            if !contains_other {
+                push_fill_tri([a, b, c], paint, global_alpha, clip_v, out);
+                indices.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+
+        if !clipped {
+            // Remove zero-area collinear bridge spikes before fan fallback
+            let mut removed_deg = false;
+            let m = indices.len();
+            for i in 0..m {
+                let a = poly[indices[(i + m - 1) % m]];
+                let b = poly[indices[i]];
+                let c = poly[indices[(i + 1) % m]];
+                if cross2(a, b, c).abs() <= 1e-4 {
+                    indices.remove(i);
+                    removed_deg = true;
+                    break;
+                }
+            }
+            if removed_deg {
+                continue;
+            }
+            let a = poly[indices[0]];
+            for i in 1..(indices.len() - 1) {
+                push_fill_tri(
+                    [a, poly[indices[i]], poly[indices[i + 1]]],
+                    paint,
+                    global_alpha,
+                    clip_v,
+                    out,
+                );
+            }
+            indices.clear();
+            break;
+        }
+    }
+
+    if indices.len() == 3 {
+        push_fill_tri(
+            [poly[indices[0]], poly[indices[1]], poly[indices[2]]],
+            paint,
+            global_alpha,
+            clip_v,
+            out,
+        );
+    }
+}
+
+fn push_fill_tri(
+    pts: [Vec2; 3],
+    paint: &Paint,
+    global_alpha: f32,
+    clip: [f32; 4],
+    out: &mut Vec<PathVertex>,
+) {
+    for p in pts.iter() {
+        out.push(PathVertex {
+            pos: [p.x, p.y],
+            edge: [0.0, 0.0],
+            color: paint.sample_at(*p, global_alpha).to_array(),
+            clip,
+        });
+    }
+}
+
+struct StrokeCtx<'a> {
+    half_w: f32,
+    feather: f32,
+    style: &'a StrokeStyle,
+    paint: &'a Paint,
+    global_alpha: f32,
+    clip: [f32; 4],
+}
+
+/// Expands stroked subpaths into anti-aliased triangles with caps, joins, and dash support.
+pub(crate) fn tessellate_stroke(
+    subpaths: &[Subpath],
+    style: &StrokeStyle,
+    scale: f32,
+    paint: &Paint,
+    global_alpha: f32,
+    clip: Rect,
+    out: &mut Vec<PathVertex>,
+) {
+    let stroke_w = (style.width * scale).max(0.5);
+    let aa_pad = 0.75f32;
+    let half_w = stroke_w * 0.5 + aa_pad;
+    let feather = (aa_pad * 2.0 / half_w).min(0.95);
+    let ctx = StrokeCtx {
+        half_w,
+        feather,
+        style,
+        paint,
+        global_alpha,
+        clip: clip_arr(clip),
+    };
+
+    let dashed_paths: Vec<Subpath> = if !style.dash.is_empty() {
+        apply_dash(subpaths, &style.dash, style.dash_offset, scale)
+    } else {
+        subpaths.to_vec()
+    };
+
+    for sp in dashed_paths.iter() {
+        let n = sp.points.len();
+        if n < 2 {
+            continue;
+        }
+        let seg_count = if sp.closed { n } else { n - 1 };
+
+        let mut valid_segs: Vec<(Vec2, Vec2, Vec2, Vec2)> = Vec::with_capacity(seg_count);
+        for i in 0..seg_count {
+            let p0 = sp.points[i];
+            let p1 = sp.points[(i + 1) % n];
+            let dx = p1.x - p0.x;
+            let dy = p1.y - p0.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1e-4 {
+                continue;
+            }
+            let dir = Vec2::new(dx / len, dy / len);
+            let norm = Vec2::new(-dir.y, dir.x);
+            valid_segs.push((p0, p1, dir, norm));
+        }
+
+        if valid_segs.is_empty() {
+            continue;
+        }
+
+        let m = valid_segs.len();
+        // Precompute seamless shared miter offsets for gentle bends (dot(d0, d1) > 0.7)
+        // so smooth curves and scrolling line charts have zero self-overlap AA shimmer.
+        let join_count = if sp.closed { m } else { m - 1 };
+        let mut smooth_join: Vec<Option<Vec2>> = vec![None; join_count];
+        for i in 0..join_count {
+            let (_, _, d0, n0) = valid_segs[i];
+            let (_, _, d1, n1) = valid_segs[(i + 1) % m];
+            let dot_d = d0.x * d1.x + d0.y * d1.y;
+            if dot_d > 0.7 {
+                let bx = n0.x + n1.x;
+                let by = n0.y + n1.y;
+                let blen = (bx * bx + by * by).sqrt();
+                if blen > 1e-4 {
+                    let b = Vec2::new(bx / blen, by / blen);
+                    let denom = (b.x * n0.x + b.y * n0.y).max(0.5);
+                    let scale = half_w / denom;
+                    smooth_join[i] = Some(Vec2::new(b.x * scale, b.y * scale));
+                }
+            }
+        }
+
+        for i in 0..m {
+            let (mut p0, mut p1, dir, norm) = valid_segs[i];
+            if !sp.closed && style.cap == LineCap::Square {
+                if i == 0 {
+                    p0 = Vec2::new(
+                        p0.x - dir.x * (stroke_w * 0.5),
+                        p0.y - dir.y * (stroke_w * 0.5),
+                    );
+                }
+                if i == m - 1 {
+                    p1 = Vec2::new(
+                        p1.x + dir.x * (stroke_w * 0.5),
+                        p1.y + dir.y * (stroke_w * 0.5),
+                    );
+                }
+            }
+
+            let def_off = Vec2::new(norm.x * half_w, norm.y * half_w);
+            let start_off = if i > 0 {
+                smooth_join[i - 1].unwrap_or(def_off)
+            } else if sp.closed && m > 1 {
+                smooth_join[m - 1].unwrap_or(def_off)
+            } else {
+                def_off
+            };
+
+            let end_off = if i < join_count {
+                smooth_join[i].unwrap_or(def_off)
+            } else {
+                def_off
+            };
+
+            let l0 = Vec2::new(p0.x + start_off.x, p0.y + start_off.y);
+            let r0 = Vec2::new(p0.x - start_off.x, p0.y - start_off.y);
+            let l1 = Vec2::new(p1.x + end_off.x, p1.y + end_off.y);
+            let r1 = Vec2::new(p1.x - end_off.x, p1.y - end_off.y);
+
+            push_stroke_tri([l0, r0, l1], [1.0, -1.0, 1.0], &ctx, out);
+            push_stroke_tri([r0, r1, l1], [-1.0, -1.0, 1.0], &ctx, out);
+        }
+
+        for i in 0..join_count {
+            if smooth_join[i].is_some() {
+                continue;
+            }
+            let (_, p, d0, n0) = valid_segs[i];
+            let (_, _, d1, n1) = valid_segs[(i + 1) % m];
+            emit_join(p, (d0, n0), (d1, n1), &ctx, out);
+        }
+
+        if !sp.closed && style.cap == LineCap::Round {
+            let (start_p, _, d_start, _) = valid_segs[0];
+            let (_, end_p, d_end, _) = valid_segs[m - 1];
+            emit_round_cap(start_p, Vec2::new(-d_start.x, -d_start.y), &ctx, out);
+            emit_round_cap(end_p, d_end, &ctx, out);
+        }
+    }
+}
+
+fn push_stroke_tri(
+    pts: [Vec2; 3],
+    edges: [f32; 3],
+    ctx: &StrokeCtx<'_>,
+    out: &mut Vec<PathVertex>,
+) {
+    for i in 0..3 {
+        out.push(PathVertex {
+            pos: [pts[i].x, pts[i].y],
+            edge: [edges[i], ctx.feather],
+            color: ctx.paint.sample_at(pts[i], ctx.global_alpha).to_array(),
+            clip: ctx.clip,
+        });
+    }
+}
+
+fn emit_join(
+    p: Vec2,
+    seg0: (Vec2, Vec2),
+    seg1: (Vec2, Vec2),
+    ctx: &StrokeCtx<'_>,
+    out: &mut Vec<PathVertex>,
+) {
+    let (d0, n0) = seg0;
+    let (d1, n1) = seg1;
+    let turn = d0.x * d1.y - d0.y * d1.x;
+    if turn.abs() < 1e-4 {
+        return;
+    }
+    let sign = if turn > 0.0 { -1.0f32 } else { 1.0f32 };
+    let hw = ctx.half_w;
+    let o0 = Vec2::new(p.x + n0.x * sign * hw, p.y + n0.y * sign * hw);
+    let o1 = Vec2::new(p.x + n1.x * sign * hw, p.y + n1.y * sign * hw);
+
+    match ctx.style.join {
+        LineJoin::Bevel => {
+            push_stroke_tri([p, o0, o1], [0.0, 1.0, 1.0], ctx, out);
+        }
+        LineJoin::Miter => {
+            let bx = (n0.x + n1.x) * sign;
+            let by = (n0.y + n1.y) * sign;
+            let blen2 = bx * bx + by * by;
+            if blen2 > 1e-5 {
+                let scale = (2.0 / blen2).sqrt();
+                if scale <= ctx.style.miter_limit {
+                    let blen = blen2.sqrt();
+                    let miter = Vec2::new(
+                        p.x + (bx / blen) * hw * scale,
+                        p.y + (by / blen) * hw * scale,
+                    );
+                    push_stroke_tri([p, o0, miter], [0.0, 1.0, 1.0], ctx, out);
+                    push_stroke_tri([p, miter, o1], [0.0, 1.0, 1.0], ctx, out);
+                    return;
+                }
+            }
+            push_stroke_tri([p, o0, o1], [0.0, 1.0, 1.0], ctx, out);
+        }
+        LineJoin::Round => {
+            let a0 = (n0.y * sign).atan2(n0.x * sign);
+            let mut a1 = (n1.y * sign).atan2(n1.x * sign);
+            let mut delta = a1 - a0;
+            if delta > std::f32::consts::PI {
+                delta -= std::f32::consts::TAU;
+            } else if delta < -std::f32::consts::PI {
+                delta += std::f32::consts::TAU;
+            }
+            a1 = a0 + delta;
+            let steps = ((delta.abs() * 5.0).ceil() as usize).clamp(3, 12);
+            let mut prev = o0;
+            for s in 1..=steps {
+                let t = (s as f32) / (steps as f32);
+                let ang = a0 + (a1 - a0) * t;
+                let cur = Vec2::new(p.x + ang.cos() * hw, p.y + ang.sin() * hw);
+                push_stroke_tri([p, prev, cur], [0.0, 1.0, 1.0], ctx, out);
+                prev = cur;
+            }
+        }
+    }
+}
+
+fn emit_round_cap(center: Vec2, outward: Vec2, ctx: &StrokeCtx<'_>, out: &mut Vec<PathVertex>) {
+    let base_ang = outward.y.atan2(outward.x) - std::f32::consts::FRAC_PI_2;
+    let steps = 8usize;
+    let hw = ctx.half_w;
+    let mut prev = Vec2::new(
+        center.x + base_ang.cos() * hw,
+        center.y + base_ang.sin() * hw,
+    );
+    for s in 1..=steps {
+        let ang = base_ang + std::f32::consts::PI * ((s as f32) / (steps as f32));
+        let cur = Vec2::new(center.x + ang.cos() * hw, center.y + ang.sin() * hw);
+        push_stroke_tri([center, prev, cur], [0.0, 1.0, 1.0], ctx, out);
+        prev = cur;
+    }
+}
+
+fn apply_dash(subpaths: &[Subpath], dash: &[f32], dash_offset: f32, scale: f32) -> Vec<Subpath> {
+    let mut pattern: Vec<f32> = Vec::with_capacity(dash.len() * 2);
+    for &d in dash.iter() {
+        let v = (d * scale).max(0.5);
+        pattern.push(v);
+    }
+    if (pattern.len() & 1) == 1 {
+        let copy = pattern.clone();
+        pattern.extend(copy);
+    }
+    let total_pat: f32 = pattern.iter().sum();
+    if total_pat < 0.5 {
+        return subpaths.to_vec();
+    }
+
+    let mut out = Vec::new();
+    for sp in subpaths.iter() {
+        let n = sp.points.len();
+        if n < 2 {
+            continue;
+        }
+        let seg_count = if sp.closed { n } else { n - 1 };
+
+        let mut phase = (dash_offset * scale) % total_pat;
+        if phase < 0.0 {
+            phase += total_pat;
+        }
+        let mut pat_idx = 0usize;
+        while phase >= pattern[pat_idx] {
+            phase -= pattern[pat_idx];
+            pat_idx = (pat_idx + 1) % pattern.len();
+        }
+        let mut drawing = (pat_idx & 1) == 0;
+        let mut rem = pattern[pat_idx] - phase;
+        let mut cur_dash: Vec<Vec2> = Vec::new();
+
+        for i in 0..seg_count {
+            let mut a = sp.points[i];
+            let b = sp.points[(i + 1) % n];
+            let mut seg_len = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt();
+            if seg_len < 1e-4 {
+                continue;
+            }
+            if drawing && cur_dash.is_empty() {
+                cur_dash.push(a);
+            }
+            while seg_len > 1e-4 {
+                if seg_len <= rem {
+                    if drawing {
+                        cur_dash.push(b);
+                    }
+                    rem -= seg_len;
+                    seg_len = 0.0;
+                } else {
+                    let t = rem / seg_len;
+                    let mid = Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                    if drawing {
+                        cur_dash.push(mid);
+                        if cur_dash.len() >= 2 {
+                            out.push(Subpath {
+                                points: std::mem::take(&mut cur_dash),
+                                closed: false,
+                            });
+                        } else {
+                            cur_dash.clear();
+                        }
+                    }
+                    a = mid;
+                    seg_len -= rem;
+                    pat_idx = (pat_idx + 1) % pattern.len();
+                    drawing = (pat_idx & 1) == 0;
+                    rem = pattern[pat_idx];
+                    if drawing {
+                        cur_dash.push(a);
+                    }
+                }
+            }
+        }
+        if cur_dash.len() >= 2 {
+            out.push(Subpath {
+                points: cur_dash,
+                closed: false,
+            });
+        }
+    }
+    out
+}
+
+/// Returns `true` if `point` lies within the stroked outline of `subpaths` using `style`
+/// (honoring `width`, `cap`, and `dash` patterns).
+pub(crate) fn subpaths_stroke_contains_point(
+    subpaths: &[Subpath],
+    point: Vec2,
+    style: &StrokeStyle,
+    scale: f32,
+) -> bool {
+    let stroke_w = (style.width * scale).max(0.5);
+    let half_w = stroke_w * 0.5;
+    let half_w2 = half_w * half_w;
+
+    let dashed_paths: Vec<Subpath> = if !style.dash.is_empty() {
+        apply_dash(subpaths, &style.dash, style.dash_offset, scale)
+    } else {
+        subpaths.to_vec()
+    };
+
+    for sp in dashed_paths.iter() {
+        let n = sp.points.len();
+        if n < 2 {
+            continue;
+        }
+        let seg_count = if sp.closed { n } else { n - 1 };
+        for i in 0..seg_count {
+            let mut a = sp.points[i];
+            let mut b = sp.points[(i + 1) % n];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1e-5 {
+                let px = point.x - a.x;
+                let py = point.y - a.y;
+                if px * px + py * py <= half_w2 {
+                    return true;
+                }
+                continue;
+            }
+            let ux = dx / len;
+            let uy = dy / len;
+            let is_start = !sp.closed && i == 0;
+            let is_end = !sp.closed && i == seg_count - 1;
+
+            if style.cap == LineCap::Square {
+                if is_start {
+                    a = Vec2::new(a.x - ux * half_w, a.y - uy * half_w);
+                }
+                if is_end {
+                    b = Vec2::new(b.x + ux * half_w, b.y + uy * half_w);
+                }
+            }
+
+            let abx = b.x - a.x;
+            let aby = b.y - a.y;
+            let ab_len2 = abx * abx + aby * aby;
+            let proj = ((point.x - a.x) * abx + (point.y - a.y) * aby) / ab_len2.max(1e-8);
+
+            // For Butt/Square caps at open endpoints, reject points strictly past the cap plane
+            if style.cap != LineCap::Round {
+                if is_start && proj < 0.0 {
+                    continue;
+                }
+                if is_end && proj > 1.0 {
+                    continue;
+                }
+            }
+
+            let t = proj.clamp(0.0, 1.0);
+            let cx = a.x + abx * t;
+            let cy = a.y + aby * t;
+            let ddx = point.x - cx;
+            let ddy = point.y - cy;
+            if ddx * ddx + ddy * ddy <= half_w2 {
+                return true;
+            }
+        }
+    }
+    false
+}

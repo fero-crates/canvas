@@ -1,0 +1,570 @@
+//! Reusable 2D vector path builder with adaptive Bezier, arc, and rounded-rect flattening.
+
+use math::Vec2;
+
+use crate::{
+    paint::{FillRule, Rect, StrokeStyle, Transform2D},
+    tess::subpaths_stroke_contains_point,
+};
+
+#[derive(Clone, Debug)]
+enum PathVerb {
+    MoveTo(Vec2),
+    LineTo(Vec2),
+    QuadTo(Vec2, Vec2),
+    CubicTo(Vec2, Vec2, Vec2),
+    Close,
+}
+
+/// Flattened polyline subpath produced from a [`Path`].
+#[derive(Clone, Debug)]
+pub(crate) struct Subpath {
+    pub(crate) points: Vec<Vec2>,
+    pub(crate) closed: bool,
+}
+
+/// Reusable 2D vector path supporting lines, quadratic/cubic Beziers, arcs, circles,
+/// polygons, and rounded rectangles (modeled after HTML5 `Path2D`).
+///
+/// # Example
+/// ```fero
+/// use canvas::Path;
+///
+/// let mut path = Path::new();
+/// path.move_to(0.0, 0.0);
+/// path.line_to(100.0, 0.0);
+/// path.cubic_to(100.0, 50.0, 50.0, 100.0, 0.0, 100.0);
+/// path.close();
+/// assert!(!path.is_empty());
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Path {
+    verbs: Vec<PathVerb>,
+    current: Option<Vec2>,
+}
+
+impl Path {
+    /// Creates a new empty [`Path`].
+    pub fn new() -> Path {
+        Path {
+            verbs: Vec::new(),
+            current: None,
+        }
+    }
+
+    /// Removes all segments from this path while keeping allocated capacity.
+    pub fn clear(&mut self) {
+        self.verbs.clear();
+        self.current = None;
+    }
+
+    /// Returns `true` if the path contains no drawing commands.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.verbs.is_empty()
+    }
+
+    /// Starts a new subpath at `(x, y)`.
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        let p = Vec2::new(x, y);
+        self.verbs.push(PathVerb::MoveTo(p));
+        self.current = Some(p);
+    }
+
+    /// Connects the current point to `(x, y)` with a straight line segment.
+    pub fn line_to(&mut self, x: f32, y: f32) {
+        let p = Vec2::new(x, y);
+        if self.current.is_none() {
+            self.verbs.push(PathVerb::MoveTo(p));
+        } else {
+            self.verbs.push(PathVerb::LineTo(p));
+        }
+        self.current = Some(p);
+    }
+
+    /// Appends a quadratic Bezier curve with control point `(cx, cy)` ending at `(x, y)`.
+    pub fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let ctrl = Vec2::new(cx, cy);
+        let end = Vec2::new(x, y);
+        if self.current.is_none() {
+            self.verbs.push(PathVerb::MoveTo(ctrl));
+        }
+        self.verbs.push(PathVerb::QuadTo(ctrl, end));
+        self.current = Some(end);
+    }
+
+    /// Appends a cubic Bezier curve with control points `(c1x, c1y)` and `(c2x, c2y)` ending at
+    /// `(x, y)`.
+    pub fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let c1 = Vec2::new(c1x, c1y);
+        let c2 = Vec2::new(c2x, c2y);
+        let end = Vec2::new(x, y);
+        if self.current.is_none() {
+            self.verbs.push(PathVerb::MoveTo(c1));
+        }
+        self.verbs.push(PathVerb::CubicTo(c1, c2, end));
+        self.current = Some(end);
+    }
+
+    /// Closes the current subpath by connecting back to its starting point.
+    pub fn close(&mut self) {
+        self.verbs.push(PathVerb::Close);
+    }
+
+    /// Appends a circular arc centered at `(cx, cy)` with `radius` from `start_angle` to
+    /// `end_angle` (radians).
+    pub fn arc(&mut self, cx: f32, cy: f32, radius: f32, start_angle: f32, end_angle: f32) {
+        let r = radius.abs();
+        if r < 1e-4 {
+            return;
+        }
+        let sweep = end_angle - start_angle;
+        let steps = ((sweep.abs() * r.sqrt() * 2.5).ceil() as usize).clamp(8, 128);
+        for i in 0..=steps {
+            let t = (i as f32) / (steps as f32);
+            let a = start_angle + sweep * t;
+            let px = cx + a.cos() * r;
+            let py = cy + a.sin() * r;
+            if i == 0 && self.current.is_none() {
+                self.move_to(px, py);
+            } else {
+                self.line_to(px, py);
+            }
+        }
+    }
+
+    /// Appends a tangent circular arc of `radius` rounding the corner `(current -> (x1, y1) -> (x2,
+    /// y2))`, matching HTML5 Canvas 2D `arcTo`.
+    pub fn arc_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, radius: f32) {
+        let p1 = Vec2::new(x1, y1);
+        let p2 = Vec2::new(x2, y2);
+        let p0 = match self.current {
+            Some(p) => p,
+            None => {
+                self.move_to(x1, y1);
+                return;
+            }
+        };
+        let r = radius.max(0.0);
+        if r < 1e-4 {
+            self.line_to(x1, y1);
+            return;
+        }
+        let v1 = Vec2::new(p0.x - p1.x, p0.y - p1.y);
+        let v2 = Vec2::new(p2.x - p1.x, p2.y - p1.y);
+        let l1 = (v1.x * v1.x + v1.y * v1.y).sqrt();
+        let l2 = (v2.x * v2.x + v2.y * v2.y).sqrt();
+        if l1 < 1e-5 || l2 < 1e-5 {
+            self.line_to(x1, y1);
+            return;
+        }
+        let u1 = Vec2::new(v1.x / l1, v1.y / l1);
+        let u2 = Vec2::new(v2.x / l2, v2.y / l2);
+        let cross = u1.x * u2.y - u1.y * u2.x;
+        if cross.abs() < 1e-5 {
+            self.line_to(x1, y1);
+            return;
+        }
+        let dot = (u1.x * u2.x + u1.y * u2.y).clamp(-1.0, 1.0);
+        let half = dot.acos() * 0.5;
+        let t_dist = r / half.tan();
+        let t1 = Vec2::new(p1.x + u1.x * t_dist, p1.y + u1.y * t_dist);
+        let t2 = Vec2::new(p1.x + u2.x * t_dist, p1.y + u2.y * t_dist);
+
+        let bx = u1.x + u2.x;
+        let by = u1.y + u2.y;
+        let bl = (bx * bx + by * by).sqrt().max(1e-6);
+        let c_dist = r / half.sin();
+        let center = Vec2::new(p1.x + (bx / bl) * c_dist, p1.y + (by / bl) * c_dist);
+
+        let a1 = (t1.y - center.y).atan2(t1.x - center.x);
+        let a2 = (t2.y - center.y).atan2(t2.x - center.x);
+        let mut delta = a2 - a1;
+        while delta > std::f32::consts::PI {
+            delta -= std::f32::consts::TAU;
+        }
+        while delta <= -std::f32::consts::PI {
+            delta += std::f32::consts::TAU;
+        }
+        self.line_to(t1.x, t1.y);
+        self.arc(center.x, center.y, r, a1, a1 + delta);
+    }
+
+    /// Appends a rotated elliptical arc centered at `center` with radii `radii`, rotated clockwise
+    /// by `rotation` radians, spanning from `start_angle` to `end_angle`.
+    pub fn ellipse_arc(
+        &mut self,
+        center: Vec2,
+        radii: Vec2,
+        rotation: f32,
+        start_angle: f32,
+        end_angle: f32,
+    ) {
+        let ax = radii.x.abs();
+        let ay = radii.y.abs();
+        let rmax = ax.max(ay);
+        if rmax < 1e-4 {
+            return;
+        }
+        let sweep = end_angle - start_angle;
+        let steps = ((sweep.abs() * rmax.sqrt() * 2.5).ceil() as usize).clamp(8, 128);
+        let cr = rotation.cos();
+        let sr = rotation.sin();
+        for i in 0..=steps {
+            let t = (i as f32) / (steps as f32);
+            let a = start_angle + sweep * t;
+            let lx = a.cos() * ax;
+            let ly = a.sin() * ay;
+            let px = center.x + lx * cr - ly * sr;
+            let py = center.y + lx * sr + ly * cr;
+            if i == 0 && self.current.is_none() {
+                self.move_to(px, py);
+            } else {
+                self.line_to(px, py);
+            }
+        }
+    }
+
+    /// Appends a closed full circle centered at `(cx, cy)` with `radius`.
+    pub fn circle(&mut self, cx: f32, cy: f32, radius: f32) {
+        let r = radius.abs();
+        if r < 1e-4 {
+            return;
+        }
+        let steps = ((r.sqrt() * 14.0).ceil() as usize).clamp(24, 128);
+        for i in 0..steps {
+            let a = ((i as f32) / (steps as f32)) * std::f32::consts::TAU;
+            let px = cx + a.cos() * r;
+            let py = cy + a.sin() * r;
+            if i == 0 {
+                self.move_to(px, py);
+            } else {
+                self.line_to(px, py);
+            }
+        }
+        self.close();
+    }
+
+    /// Appends a closed axis-aligned ellipse centered at `(cx, cy)` with radii `(rx, ry)`.
+    pub fn ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32) {
+        let ax = rx.abs();
+        let ay = ry.abs();
+        let rmax = ax.max(ay);
+        if rmax < 1e-4 {
+            return;
+        }
+        let steps = ((rmax.sqrt() * 14.0).ceil() as usize).clamp(24, 128);
+        for i in 0..steps {
+            let a = ((i as f32) / (steps as f32)) * std::f32::consts::TAU;
+            let px = cx + a.cos() * ax;
+            let py = cy + a.sin() * ay;
+            if i == 0 {
+                self.move_to(px, py);
+            } else {
+                self.line_to(px, py);
+            }
+        }
+        self.close();
+    }
+
+    /// Appends a closed axis-aligned rectangle.
+    pub fn rect(&mut self, rect: Rect) {
+        self.move_to(rect.x, rect.y);
+        self.line_to(rect.right(), rect.y);
+        self.line_to(rect.right(), rect.bottom());
+        self.line_to(rect.x, rect.bottom());
+        self.close();
+    }
+
+    /// Appends a closed rounded rectangle with uniform corner `radius`.
+    pub fn round_rect(&mut self, rect: Rect, radius: f32) {
+        let r = radius.max(0.0).min(rect.width * 0.5).min(rect.height * 0.5);
+        if r < 0.25 {
+            self.rect(rect);
+            return;
+        }
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.right();
+        let y1 = rect.bottom();
+        let k = 0.55228475 * r;
+
+        self.move_to(x0 + r, y0);
+        self.line_to(x1 - r, y0);
+        self.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
+        self.line_to(x1, y1 - r);
+        self.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+        self.line_to(x0 + r, y1);
+        self.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+        self.line_to(x0, y0 + r);
+        self.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+        self.close();
+    }
+
+    /// Appends a closed polygon from a slice of vertices.
+    pub fn polygon(&mut self, points: &[Vec2]) {
+        if points.len() < 2 {
+            return;
+        }
+        self.move_to(points[0].x, points[0].y);
+        for p in points[1..].iter() {
+            self.line_to(p.x, p.y);
+        }
+        self.close();
+    }
+
+    /// Computes an approximate axis-aligned bounding box of this path's control points.
+    pub fn bounds(&self) -> Option<Rect> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut any = false;
+
+        for v in self.verbs.iter() {
+            let pts: [Option<Vec2>; 3] = match *v {
+                PathVerb::MoveTo(p) | PathVerb::LineTo(p) => [Some(p), None, None],
+                PathVerb::QuadTo(c, e) => [Some(c), Some(e), None],
+                PathVerb::CubicTo(c1, c2, e) => [Some(c1), Some(c2), Some(e)],
+                PathVerb::Close => [None, None, None],
+            };
+            for opt in pts.iter() {
+                if let Some(p) = *opt {
+                    any = true;
+                    if p.x < min_x {
+                        min_x = p.x;
+                    }
+                    if p.y < min_y {
+                        min_y = p.y;
+                    }
+                    if p.x > max_x {
+                        max_x = p.x;
+                    }
+                    if p.y > max_y {
+                        max_y = p.y;
+                    }
+                }
+            }
+        }
+        if any {
+            Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if `point` lies inside this path according to `rule`.
+    pub fn contains_point(&self, point: Vec2, rule: FillRule) -> bool {
+        let subpaths = self.flatten(&Transform2D::IDENTITY, 0.35);
+        subpaths_contain_point(&subpaths, point, rule)
+    }
+
+    /// Returns `true` if `point` (in screen coordinates) lies inside this path transformed by
+    /// `transform` according to `rule`.
+    pub(crate) fn contains_point_transformed(
+        &self,
+        point: Vec2,
+        transform: &Transform2D,
+        rule: FillRule,
+    ) -> bool {
+        let subpaths = self.flatten(transform, 0.35);
+        subpaths_contain_point(&subpaths, point, rule)
+    }
+
+    /// Returns `true` if `point` lies on the stroked outline of this path with `style`
+    /// (matching HTML5 Canvas 2D `isPointInStroke`).
+    pub fn stroke_contains_point(&self, point: Vec2, style: &StrokeStyle) -> bool {
+        let subpaths = self.flatten(&Transform2D::IDENTITY, 0.35);
+        subpaths_stroke_contains_point(&subpaths, point, style, 1.0)
+    }
+
+    /// Returns `true` if screen-space `point` lies on the stroked outline of this path
+    /// transformed by `transform`.
+    pub(crate) fn stroke_contains_point_transformed(
+        &self,
+        point: Vec2,
+        transform: &Transform2D,
+        style: &StrokeStyle,
+    ) -> bool {
+        let subpaths = self.flatten(transform, 0.35);
+        subpaths_stroke_contains_point(&subpaths, point, style, transform.approx_scale())
+    }
+
+    /// Transforms and adaptively flattens all subpaths into screen-space polylines.
+    pub(crate) fn flatten(&self, transform: &Transform2D, tolerance: f32) -> Vec<Subpath> {
+        let tol = tolerance.max(0.05);
+        let mut out: Vec<Subpath> = Vec::new();
+        let mut cur_pts: Vec<Vec2> = Vec::new();
+        let mut cur_pos = Vec2::ZERO;
+
+        for verb in self.verbs.iter() {
+            match *verb {
+                PathVerb::MoveTo(p) => {
+                    if !cur_pts.is_empty() {
+                        out.push(Subpath {
+                            points: std::mem::take(&mut cur_pts),
+                            closed: false,
+                        });
+                    }
+                    let tp = transform.transform_point(p);
+                    cur_pts.push(tp);
+                    cur_pos = tp;
+                }
+                PathVerb::LineTo(p) => {
+                    let tp = transform.transform_point(p);
+                    if cur_pts.is_empty() || dist_sq(cur_pos, tp) > 1e-4 {
+                        cur_pts.push(tp);
+                        cur_pos = tp;
+                    }
+                }
+                PathVerb::QuadTo(c, e) => {
+                    let tc = transform.transform_point(c);
+                    let te = transform.transform_point(e);
+                    flatten_quad(cur_pos, tc, te, tol, 0, &mut cur_pts);
+                    cur_pos = te;
+                }
+                PathVerb::CubicTo(c1, c2, e) => {
+                    let tc1 = transform.transform_point(c1);
+                    let tc2 = transform.transform_point(c2);
+                    let te = transform.transform_point(e);
+                    flatten_cubic(cur_pos, tc1, tc2, te, tol, 0, &mut cur_pts);
+                    cur_pos = te;
+                }
+                PathVerb::Close => {
+                    if !cur_pts.is_empty() {
+                        // Drop duplicate closing point if identical to subpath start
+                        if cur_pts.len() >= 2
+                            && dist_sq(cur_pts[0], cur_pts[cur_pts.len() - 1]) < 1e-3
+                        {
+                            cur_pts.pop();
+                        }
+                        if !cur_pts.is_empty() {
+                            cur_pos = cur_pts[0];
+                            out.push(Subpath {
+                                points: std::mem::take(&mut cur_pts),
+                                closed: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !cur_pts.is_empty() {
+            out.push(Subpath {
+                points: cur_pts,
+                closed: false,
+            });
+        }
+        out
+    }
+}
+
+#[inline]
+fn dist_sq(a: Vec2, b: Vec2) -> f32 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    dx * dx + dy * dy
+}
+
+fn flatten_quad(p0: Vec2, p1: Vec2, p2: Vec2, tol: f32, depth: u32, out: &mut Vec<Vec2>) {
+    let mx = (p0.x + p2.x) * 0.5;
+    let my = (p0.y + p2.y) * 0.5;
+    let dx = p1.x - mx;
+    let dy = p1.y - my;
+    if depth >= 10 || (dx * dx + dy * dy) <= tol * tol * 4.0 {
+        out.push(p2);
+        return;
+    }
+    let p01 = Vec2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+    let p12 = Vec2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
+    let mid = Vec2::new((p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5);
+    flatten_quad(p0, p01, mid, tol, depth + 1, out);
+    flatten_quad(mid, p12, p2, tol, depth + 1, out);
+}
+
+fn flatten_cubic(
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    p3: Vec2,
+    tol: f32,
+    depth: u32,
+    out: &mut Vec<Vec2>,
+) {
+    let d1x = 3.0 * p1.x - 2.0 * p0.x - p3.x;
+    let d1y = 3.0 * p1.y - 2.0 * p0.y - p3.y;
+    let d2x = 3.0 * p2.x - p0.x - 2.0 * p3.x;
+    let d2y = 3.0 * p2.y - p0.y - 2.0 * p3.y;
+    let err2 = (d1x * d1x).max(d2x * d2x) + (d1y * d1y).max(d2y * d2y);
+    if depth >= 10 || err2 <= 16.0 * tol * tol {
+        out.push(p3);
+        return;
+    }
+    let p01 = Vec2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+    let p12 = Vec2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
+    let p23 = Vec2::new((p2.x + p3.x) * 0.5, (p2.y + p3.y) * 0.5);
+    let p012 = Vec2::new((p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5);
+    let p123 = Vec2::new((p12.x + p23.x) * 0.5, (p12.y + p23.y) * 0.5);
+    let mid = Vec2::new((p012.x + p123.x) * 0.5, (p012.y + p123.y) * 0.5);
+    flatten_cubic(p0, p01, p012, mid, tol, depth + 1, out);
+    flatten_cubic(mid, p123, p23, p3, tol, depth + 1, out);
+}
+
+#[inline]
+fn is_left(a: Vec2, b: Vec2, p: Vec2) -> f32 {
+    (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)
+}
+
+pub(crate) fn polygon_winding(pts: &[Vec2], p: Vec2) -> i32 {
+    let n = pts.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut wn = 0i32;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        if a.y <= p.y {
+            if b.y > p.y && is_left(a, b, p) > 0.0 {
+                wn += 1;
+            }
+        } else if b.y <= p.y && is_left(a, b, p) < 0.0 {
+            wn -= 1;
+        }
+    }
+    wn
+}
+
+pub(crate) fn subpaths_contain_point(subpaths: &[Subpath], p: Vec2, rule: FillRule) -> bool {
+    match rule {
+        FillRule::NonZero => {
+            let mut total = 0i32;
+            for sp in subpaths.iter() {
+                total += polygon_winding(&sp.points, p);
+            }
+            total != 0
+        }
+        FillRule::EvenOdd => {
+            let mut inside = false;
+            for sp in subpaths.iter() {
+                let pts = &sp.points;
+                let n = pts.len();
+                if n < 3 {
+                    continue;
+                }
+                for i in 0..n {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % n];
+                    if (a.y > p.y) != (b.y > p.y) {
+                        let x_int = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+                        if p.x < x_int {
+                            inside = !inside;
+                        }
+                    }
+                }
+            }
+            inside
+        }
+    }
+}

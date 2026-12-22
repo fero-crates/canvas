@@ -1,0 +1,832 @@
+//! Core strongly-typed 2D styling primitives: [`Color`], [`Paint`], [`StrokeStyle`],
+//! [`Rect`], [`Transform2D`], and typography alignment enums.
+
+use math::{Vec2, Vec4};
+
+/// Normalized RGBA color (`0.0..=1.0` per channel) for 2D vector fills, strokes, and text.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Color {
+    /// Red channel in `[0.0, 1.0]`.
+    pub r: f32,
+    /// Green channel in `[0.0, 1.0]`.
+    pub g: f32,
+    /// Blue channel in `[0.0, 1.0]`.
+    pub b: f32,
+    /// Alpha (opacity) channel in `[0.0, 1.0]`.
+    pub a: f32,
+}
+
+impl Color {
+    /// Fully transparent black.
+    pub const TRANSPARENT: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    /// Opaque black.
+    pub const BLACK: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    /// Opaque white.
+    pub const WHITE: Color = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    /// Opaque crimson red.
+    pub const RED: Color = Color {
+        r: 0.94,
+        g: 0.27,
+        b: 0.27,
+        a: 1.0,
+    };
+    /// Opaque emerald green.
+    pub const GREEN: Color = Color {
+        r: 0.18,
+        g: 0.84,
+        b: 0.55,
+        a: 1.0,
+    };
+    /// Opaque sky blue.
+    pub const BLUE: Color = Color {
+        r: 0.23,
+        g: 0.56,
+        b: 0.98,
+        a: 1.0,
+    };
+    /// Opaque electric cyan.
+    pub const CYAN: Color = Color {
+        r: 0.13,
+        g: 0.83,
+        b: 0.93,
+        a: 1.0,
+    };
+    /// Opaque warm amber gold.
+    pub const GOLD: Color = Color {
+        r: 0.98,
+        g: 0.72,
+        b: 0.18,
+        a: 1.0,
+    };
+    /// Opaque neon magenta.
+    pub const MAGENTA: Color = Color {
+        r: 0.92,
+        g: 0.29,
+        b: 0.68,
+        a: 1.0,
+    };
+
+    /// Creates a new color from normalized `f32` RGBA components.
+    #[inline]
+    pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color { r, g, b, a }
+    }
+
+    /// Creates an opaque color from normalized `f32` RGB components.
+    #[inline]
+    pub const fn rgb(r: f32, g: f32, b: f32) -> Color {
+        Color { r, g, b, a: 1.0 }
+    }
+
+    /// Creates a color from 8-bit `0..=255` RGBA channels.
+    #[inline]
+    pub fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color {
+            r: (r as f32) / 255.0,
+            g: (g as f32) / 255.0,
+            b: (b as f32) / 255.0,
+            a: (a as f32) / 255.0,
+        }
+    }
+
+    /// Creates an opaque color from 8-bit `0..=255` RGB channels.
+    #[inline]
+    pub fn rgb_u8(r: u8, g: u8, b: u8) -> Color {
+        Color::rgba_u8(r, g, b, 255)
+    }
+
+    /// Creates an opaque color from a 24-bit `0xRRGGBB` hex integer.
+    #[inline]
+    pub fn hex(rgb: u32) -> Color {
+        let r = ((rgb >> 16) & 0xFF) as u8;
+        let g = ((rgb >> 8) & 0xFF) as u8;
+        let b = (rgb & 0xFF) as u8;
+        Color::rgb_u8(r, g, b)
+    }
+
+    /// Converts an [`image::Color`] into a normalized [`Color`].
+    #[inline]
+    pub fn from_image_color(c: image::Color) -> Color {
+        Color::rgba(c.r, c.g, c.b, c.a)
+    }
+
+    /// Returns a copy of this color with its alpha replaced by `alpha`.
+    #[inline]
+    pub fn with_alpha(self, alpha: f32) -> Color {
+        Color {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: alpha.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Multiplies this color's alpha by `factor`.
+    #[inline]
+    pub fn mul_alpha(self, factor: f32) -> Color {
+        self.with_alpha(self.a * factor)
+    }
+
+    /// Linearly interpolates between `self` and `other` at `t` in `[0.0, 1.0]`.
+    #[inline]
+    pub fn lerp(self, other: Color, t: f32) -> Color {
+        let u = t.clamp(0.0, 1.0);
+        Color {
+            r: self.r + (other.r - self.r) * u,
+            g: self.g + (other.g - self.g) * u,
+            b: self.b + (other.b - self.b) * u,
+            a: self.a + (other.a - self.a) * u,
+        }
+    }
+
+    /// Converts this color into a `[r, g, b, a]` array.
+    #[inline]
+    pub fn to_array(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+
+    /// Converts this color into a [`math::Vec4`].
+    #[inline]
+    pub fn to_vec4(self) -> Vec4 {
+        Vec4::new(self.r, self.g, self.b, self.a)
+    }
+}
+
+/// A position-color stop inside a linear or radial gradient [`Paint`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ColorStop {
+    /// Normalized stop offset in `[0.0, 1.0]`.
+    pub offset: f32,
+    /// Color at this stop.
+    pub color: Color,
+}
+
+impl ColorStop {
+    /// Creates a new gradient [`ColorStop`] at `offset` (`0.0..=1.0`).
+    #[inline]
+    pub fn new(offset: f32, color: Color) -> ColorStop {
+        ColorStop {
+            offset: offset.clamp(0.0, 1.0),
+            color,
+        }
+    }
+}
+
+/// Tiling behavior for [`Paint::Pattern`] fills and strokes (matching HTML5 `CanvasPattern`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RepeatMode {
+    /// Tile infinitely along both X and Y axes (`repeat`).
+    #[default]
+    Repeat,
+    /// Tile horizontally along X only (`repeat-x`); out-of-bounds Y is transparent.
+    RepeatX,
+    /// Tile vertically along Y only (`repeat-y`); out-of-bounds X is transparent.
+    RepeatY,
+    /// Draw a single non-repeating instance (`no-repeat`); pixels outside `[0, 1]` are
+    /// transparent.
+    NoRepeat,
+}
+
+impl RepeatMode {
+    /// Encodes the repeat mode as a float constant for the GPU pattern shader.
+    #[inline]
+    pub(crate) fn shader_code(self) -> f32 {
+        match self {
+            RepeatMode::Repeat => 0.0,
+            RepeatMode::RepeatX => 1.0,
+            RepeatMode::RepeatY => 2.0,
+            RepeatMode::NoRepeat => 3.0,
+        }
+    }
+}
+
+/// Drop-shadow configuration applied automatically to subsequent draw calls
+/// (matching HTML5 Canvas 2D `shadowColor`, `shadowBlur`, `shadowOffsetX`, and `shadowOffsetY`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ShadowStyle {
+    /// Shadow tint color (alpha `0.0` disables the shadow).
+    pub color: Color,
+    /// Offset in logical pixels `(offset_x, offset_y)`.
+    pub offset: Vec2,
+    /// Gaussian-like blur radius in logical pixels (`0.0` = crisp offset shadow).
+    pub blur: f32,
+}
+
+impl Default for ShadowStyle {
+    fn default() -> ShadowStyle {
+        ShadowStyle {
+            color: Color::TRANSPARENT,
+            offset: Vec2::ZERO,
+            blur: 0.0,
+        }
+    }
+}
+
+impl ShadowStyle {
+    /// Creates a new [`ShadowStyle`] with the given color, offset, and blur radius.
+    #[inline]
+    pub fn new(color: Color, offset_x: f32, offset_y: f32, blur: f32) -> ShadowStyle {
+        ShadowStyle {
+            color,
+            offset: Vec2::new(offset_x, offset_y),
+            blur: blur.max(0.0),
+        }
+    }
+
+    /// Returns `true` if this shadow has visible alpha.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.color.a > 0.002
+    }
+}
+
+/// Fill or stroke paint source: solid color, linear/radial/conic gradient, or image pattern.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Paint {
+    /// Uniform RGBA color.
+    Solid(Color),
+    /// Linear gradient transitioning from `start` to `end` through ordered `stops`.
+    LinearGradient {
+        /// Start point in logical canvas coordinates.
+        start: Vec2,
+        /// End point in logical canvas coordinates.
+        end: Vec2,
+        /// Color stops ordered by `offset` (`0.0..=1.0`).
+        stops: Vec<ColorStop>,
+    },
+    /// Radial gradient expanding from `center` out to `radius` through ordered `stops`.
+    RadialGradient {
+        /// Center point in logical canvas coordinates.
+        center: Vec2,
+        /// Outer radius in logical pixels.
+        radius: f32,
+        /// Color stops ordered by `offset` (`0.0..=1.0`).
+        stops: Vec<ColorStop>,
+    },
+    /// Conic (sweep / angular) gradient sweeping clockwise around `center` starting at
+    /// `start_angle` radians (matching HTML5 `createConicGradient`).
+    ConicGradient {
+        /// Sweep center in logical canvas coordinates.
+        center: Vec2,
+        /// Starting angle in radians (`0.0` points along +X; `-FRAC_PI_2` points up).
+        start_angle: f32,
+        /// Color stops ordered by `offset` (`0.0..=1.0` over a full `2π` turn).
+        stops: Vec<ColorStop>,
+    },
+    /// Repeating or clamped texture pattern backed by an uploaded [`ImageId`]
+    /// (matching HTML5 `createPattern`).
+    Pattern {
+        /// Registered GPU texture handle.
+        image: ImageId,
+        /// Horizontal/vertical tiling behavior.
+        repeat: RepeatMode,
+        /// Pattern origin offset in logical canvas coordinates.
+        offset: Vec2,
+        /// Pattern scale factor `(sx, sy)` (`1.0` = 1 texel per logical pixel).
+        scale: Vec2,
+    },
+}
+
+impl Paint {
+    /// Creates a solid-color [`Paint`].
+    #[inline]
+    pub fn color(c: Color) -> Paint {
+        Paint::Solid(c)
+    }
+
+    /// Creates a two-stop linear gradient between `(x0, y0)` and `(x1, y1)`.
+    pub fn linear_gradient(x0: f32, y0: f32, x1: f32, y1: f32, c0: Color, c1: Color) -> Paint {
+        Paint::LinearGradient {
+            start: Vec2::new(x0, y0),
+            end: Vec2::new(x1, y1),
+            stops: vec![ColorStop::new(0.0, c0), ColorStop::new(1.0, c1)],
+        }
+    }
+
+    /// Creates a multi-stop linear gradient between `start` and `end`.
+    pub fn linear_gradient_stops(start: Vec2, end: Vec2, stops: Vec<ColorStop>) -> Paint {
+        Paint::LinearGradient { start, end, stops }
+    }
+
+    /// Creates a two-stop radial gradient centered at `(cx, cy)` with outer `radius`.
+    pub fn radial_gradient(cx: f32, cy: f32, radius: f32, inner: Color, outer: Color) -> Paint {
+        Paint::RadialGradient {
+            center: Vec2::new(cx, cy),
+            radius: radius.max(0.001),
+            stops: vec![ColorStop::new(0.0, inner), ColorStop::new(1.0, outer)],
+        }
+    }
+
+    /// Creates a multi-stop conic (sweep) gradient around `(cx, cy)` starting at `start_angle`
+    /// radians.
+    pub fn conic_gradient(cx: f32, cy: f32, start_angle: f32, stops: Vec<ColorStop>) -> Paint {
+        Paint::ConicGradient {
+            center: Vec2::new(cx, cy),
+            start_angle,
+            stops,
+        }
+    }
+
+    /// Creates a two-stop conic (sweep) gradient around `(cx, cy)` from `c0` to `c1`.
+    pub fn conic_gradient_two(cx: f32, cy: f32, start_angle: f32, c0: Color, c1: Color) -> Paint {
+        Paint::ConicGradient {
+            center: Vec2::new(cx, cy),
+            start_angle,
+            stops: vec![ColorStop::new(0.0, c0), ColorStop::new(1.0, c1)],
+        }
+    }
+
+    /// Creates a tiled texture pattern [`Paint`] backed by `image` with the given [`RepeatMode`].
+    pub fn pattern(image: ImageId, repeat: RepeatMode) -> Paint {
+        Paint::Pattern {
+            image,
+            repeat,
+            offset: Vec2::ZERO,
+            scale: Vec2::new(1.0, 1.0),
+        }
+    }
+
+    /// Creates a transformed texture pattern [`Paint`] with explicit `offset` and `scale`.
+    pub fn pattern_transformed(
+        image: ImageId,
+        repeat: RepeatMode,
+        offset: Vec2,
+        scale: Vec2,
+    ) -> Paint {
+        Paint::Pattern {
+            image,
+            repeat,
+            offset,
+            scale: Vec2::new(scale.x.max(1e-4), scale.y.max(1e-4)),
+        }
+    }
+
+    /// Evaluates the paint color at a logical screen-space point `p` with global `alpha`.
+    pub fn sample_at(&self, p: Vec2, global_alpha: f32) -> Color {
+        let base = match self {
+            Paint::Solid(c) => *c,
+            Paint::LinearGradient { start, end, stops } => {
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 < 1e-6 {
+                    0.0
+                } else {
+                    (((p.x - start.x) * dx + (p.y - start.y) * dy) / len2).clamp(0.0, 1.0)
+                };
+                sample_stops(stops, t)
+            }
+            Paint::RadialGradient {
+                center,
+                radius,
+                stops,
+            } => {
+                let dx = p.x - center.x;
+                let dy = p.y - center.y;
+                let t = ((dx * dx + dy * dy).sqrt() / radius.max(0.001)).clamp(0.0, 1.0);
+                sample_stops(stops, t)
+            }
+            Paint::ConicGradient {
+                center,
+                start_angle,
+                stops,
+            } => {
+                let ang = (p.y - center.y).atan2(p.x - center.x) - *start_angle;
+                let mut t = (ang / std::f32::consts::TAU) % 1.0;
+                if t < 0.0 {
+                    t += 1.0;
+                }
+                sample_stops(stops, t)
+            }
+            Paint::Pattern { .. } => Color::WHITE,
+        };
+        base.mul_alpha(global_alpha)
+    }
+
+    /// Extracts endpoints `(color0, color1, grad_mode, p0, p1_or_r)` for the fast GPU SDF shader.
+    pub(crate) fn to_sdf_params(&self, global_alpha: f32) -> (Color, Color, f32, Vec2, Vec2) {
+        match self {
+            Paint::Solid(c) => {
+                let col = c.mul_alpha(global_alpha);
+                (col, col, 0.0, Vec2::ZERO, Vec2::ZERO)
+            }
+            Paint::LinearGradient { start, end, stops } => {
+                let c0 = sample_stops(stops, 0.0).mul_alpha(global_alpha);
+                let c1 = sample_stops(stops, 1.0).mul_alpha(global_alpha);
+                (c0, c1, 1.0, *start, *end)
+            }
+            Paint::RadialGradient {
+                center,
+                radius,
+                stops,
+            } => {
+                let c0 = sample_stops(stops, 0.0).mul_alpha(global_alpha);
+                let c1 = sample_stops(stops, 1.0).mul_alpha(global_alpha);
+                (c0, c1, 2.0, *center, Vec2::new(*radius, 0.0))
+            }
+            Paint::ConicGradient {
+                center,
+                start_angle,
+                stops,
+            } => {
+                let c0 = sample_stops(stops, 0.0).mul_alpha(global_alpha);
+                let c1 = sample_stops(stops, 1.0).mul_alpha(global_alpha);
+                let mut sa = *start_angle % std::f32::consts::TAU;
+                if sa < 0.0 {
+                    sa += std::f32::consts::TAU;
+                }
+                (c0, c1, 3.0, *center, Vec2::new(sa, 0.0))
+            }
+            Paint::Pattern { .. } => {
+                let col = Color::WHITE.mul_alpha(global_alpha);
+                (col, col, 0.0, Vec2::ZERO, Vec2::ZERO)
+            }
+        }
+    }
+}
+
+fn sample_stops(stops: &[ColorStop], t: f32) -> Color {
+    if stops.is_empty() {
+        return Color::WHITE;
+    }
+    if stops.len() == 1 || t <= stops[0].offset {
+        return stops[0].color;
+    }
+    let last = stops.len() - 1;
+    if t >= stops[last].offset {
+        return stops[last].color;
+    }
+    for i in 0..last {
+        let a = stops[i];
+        let b = stops[i + 1];
+        if t >= a.offset && t <= b.offset {
+            let span = (b.offset - a.offset).max(1e-6);
+            return a.color.lerp(b.color, (t - a.offset) / span);
+        }
+    }
+    stops[last].color
+}
+
+/// Cap style applied to the open endpoints of a stroked path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LineCap {
+    /// Flat edge terminating squarely at the endpoint.
+    Butt,
+    /// Semicircular cap extending by half the stroke width.
+    Round,
+    /// Square cap extending by half the stroke width.
+    Square,
+}
+
+/// Corner join style connecting consecutive segments of a stroked path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LineJoin {
+    /// Sharp pointed miter corner (falls back to bevel beyond `miter_limit`).
+    Miter,
+    /// Flat beveled corner.
+    Bevel,
+    /// Smooth circular arc corner.
+    Round,
+}
+
+/// Stroke configuration matching HTML5 Canvas 2D line styling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeStyle {
+    /// Stroke width in logical pixels (default `1.0`).
+    pub width: f32,
+    /// Open endpoint cap style (default [`LineCap::Butt`]).
+    pub cap: LineCap,
+    /// Corner join style (default [`LineJoin::Miter`]).
+    pub join: LineJoin,
+    /// Maximum miter-to-half-width ratio before falling back to bevel (default `10.0`).
+    pub miter_limit: f32,
+    /// Alternating `[dash, gap, ...]` lengths in logical pixels (empty = solid line).
+    pub dash: Vec<f32>,
+    /// Starting phase offset into `dash` in logical pixels.
+    pub dash_offset: f32,
+}
+
+impl Default for StrokeStyle {
+    fn default() -> StrokeStyle {
+        StrokeStyle {
+            width: 1.0,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter_limit: 10.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+        }
+    }
+}
+
+impl StrokeStyle {
+    /// Creates a solid [`StrokeStyle`] with the given stroke `width`.
+    pub fn new(width: f32) -> StrokeStyle {
+        StrokeStyle {
+            width: width.max(0.1),
+            ..StrokeStyle::default()
+        }
+    }
+
+    /// Sets rounded caps and joins (ideal for crisp line charts and smooth curves).
+    pub fn round(width: f32) -> StrokeStyle {
+        StrokeStyle {
+            width: width.max(0.1),
+            cap: LineCap::Round,
+            join: LineJoin::Round,
+            ..StrokeStyle::default()
+        }
+    }
+
+    /// Sets the cap style.
+    pub fn with_cap(mut self, cap: LineCap) -> StrokeStyle {
+        self.cap = cap;
+        self
+    }
+
+    /// Sets the corner join style.
+    pub fn with_join(mut self, join: LineJoin) -> StrokeStyle {
+        self.join = join;
+        self
+    }
+
+    /// Sets an alternating dash pattern (e.g. `vec![6.0, 4.0]`).
+    pub fn with_dash(mut self, dash: Vec<f32>, offset: f32) -> StrokeStyle {
+        self.dash = dash;
+        self.dash_offset = offset;
+        self
+    }
+}
+
+/// Horizontal text alignment relative to the anchor X coordinate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    /// Left edge of text starts at X.
+    Left,
+    /// Text is horizontally centered around X.
+    Center,
+    /// Right edge of text ends at X.
+    Right,
+}
+
+/// Vertical text alignment relative to the anchor Y coordinate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TextBaseline {
+    /// Top of the text line box aligns with Y.
+    Top,
+    /// Vertical midpoint of the text aligns with Y.
+    Middle,
+    /// Bottom of the text line box aligns with Y.
+    Bottom,
+}
+
+/// Axis-aligned 2D rectangle in logical canvas pixels.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Rect {
+    /// Left X coordinate.
+    pub x: f32,
+    /// Top Y coordinate.
+    pub y: f32,
+    /// Width in logical pixels.
+    pub width: f32,
+    /// Height in logical pixels.
+    pub height: f32,
+}
+
+impl Rect {
+    /// Creates a rectangle at `(x, y)` with size `(width, height)`.
+    #[inline]
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Returns the right X coordinate (`x + width`).
+    #[inline]
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    /// Returns the bottom Y coordinate (`y + height`).
+    #[inline]
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    /// Returns the center point `(cx, cy)`.
+    #[inline]
+    pub fn center(&self) -> Vec2 {
+        Vec2::new(self.x + self.width * 0.5, self.y + self.height * 0.5)
+    }
+
+    /// Returns an inset copy shrunk by `pad` on all four edges.
+    #[inline]
+    pub fn inset(&self, pad: f32) -> Rect {
+        Rect {
+            x: self.x + pad,
+            y: self.y + pad,
+            width: (self.width - pad * 2.0).max(0.0),
+            height: (self.height - pad * 2.0).max(0.0),
+        }
+    }
+
+    /// Computes the intersection of two rectangles (or an empty rectangle if disjoint).
+    #[inline]
+    pub fn intersect(&self, other: Rect) -> Rect {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        Rect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.0),
+            height: (y1 - y0).max(0.0),
+        }
+    }
+
+    /// Returns `true` if `p` lies within this rectangle.
+    #[inline]
+    pub fn contains(&self, p: Vec2) -> bool {
+        p.x >= self.x && p.x <= self.right() && p.y >= self.y && p.y <= self.bottom()
+    }
+}
+
+/// 2D affine transformation matrix `[a, b, c, d, tx, ty]`:
+///
+/// `x' = a * x + c * y + tx`, `y' = b * x + d * y + ty` (identical to Canvas 2D `DOMMatrix`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Transform2D {
+    /// Horizontal scaling / cosine term (`m11`).
+    pub a: f32,
+    /// Vertical skewing / sine term (`m12`).
+    pub b: f32,
+    /// Horizontal skewing / -sine term (`m21`).
+    pub c: f32,
+    /// Vertical scaling / cosine term (`m22`).
+    pub d: f32,
+    /// Horizontal translation (`m41`).
+    pub tx: f32,
+    /// Vertical translation (`m42`).
+    pub ty: f32,
+}
+
+impl Default for Transform2D {
+    fn default() -> Transform2D {
+        Transform2D::IDENTITY
+    }
+}
+
+impl Transform2D {
+    /// Identity 2D affine transform.
+    pub const IDENTITY: Transform2D = Transform2D {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+
+    /// Creates a pure translation transform by `(dx, dy)`.
+    #[inline]
+    pub fn translation(dx: f32, dy: f32) -> Transform2D {
+        Transform2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: dx,
+            ty: dy,
+        }
+    }
+
+    /// Creates a clockwise rotation transform by `radians`.
+    #[inline]
+    pub fn rotation(radians: f32) -> Transform2D {
+        let s = radians.sin();
+        let c = radians.cos();
+        Transform2D {
+            a: c,
+            b: s,
+            c: -s,
+            d: c,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    /// Creates a scaling transform by `(sx, sy)`.
+    #[inline]
+    pub fn scaling(sx: f32, sy: f32) -> Transform2D {
+        Transform2D {
+            a: sx,
+            b: 0.0,
+            c: 0.0,
+            d: sy,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    /// Composes `self` followed by `rhs` (`self * rhs`, matching Canvas 2D transform stacking).
+    #[inline]
+    pub fn mul(self, rhs: Transform2D) -> Transform2D {
+        Transform2D {
+            a: self.a * rhs.a + self.c * rhs.b,
+            b: self.b * rhs.a + self.d * rhs.b,
+            c: self.a * rhs.c + self.c * rhs.d,
+            d: self.b * rhs.c + self.d * rhs.d,
+            tx: self.a * rhs.tx + self.c * rhs.ty + self.tx,
+            ty: self.b * rhs.tx + self.d * rhs.ty + self.ty,
+        }
+    }
+
+    /// Transforms a 2D point `p` into destination space.
+    #[inline]
+    pub fn transform_point(&self, p: Vec2) -> Vec2 {
+        Vec2::new(
+            self.a * p.x + self.c * p.y + self.tx,
+            self.b * p.x + self.d * p.y + self.ty,
+        )
+    }
+
+    /// Returns `true` if this transform is pure axis-aligned translation + positive scale
+    /// (no rotation or shear), eligible for the analytic GPU SDF fast path.
+    #[inline]
+    pub fn is_axis_aligned(&self) -> bool {
+        self.b.abs() < 1e-5 && self.c.abs() < 1e-5 && self.a > 0.0 && self.d > 0.0
+    }
+
+    /// Estimates the average uniform scale factor (for stroke width & flattening tolerance).
+    #[inline]
+    pub fn approx_scale(&self) -> f32 {
+        let sx = (self.a * self.a + self.b * self.b).sqrt();
+        let sy = (self.c * self.c + self.d * self.d).sqrt();
+        ((sx + sy) * 0.5).max(0.01)
+    }
+}
+
+/// Fill rule controlling how self-intersecting paths and nested hole contours are filled
+/// (matching HTML5 Canvas 2D `nonzero` and `evenodd` fill rules).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FillRule {
+    /// Non-zero winding rule (default): a point is inside if the sum of contour windings is
+    /// non-zero.
+    #[default]
+    NonZero,
+    /// Even-odd parity rule: a point is inside if a ray from the point crosses an odd number of
+    /// edges.
+    EvenOdd,
+}
+
+/// Compositing blend mode for subsequent draw calls (matching common Canvas 2D
+/// `globalCompositeOperation` modes).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlendMode {
+    /// Standard Porter-Duff source-over alpha blending (default).
+    #[default]
+    SourceOver,
+    /// Additive light blending (`lighter`), ideal for glows, energy beams, and HUD bloom.
+    Additive,
+    /// Multiplicative blending (`multiply`), ideal for darkening, tinting, and ink overlays.
+    Multiply,
+    /// Screen blending (`screen`), brightening colors without clipping as harshly as additive.
+    Screen,
+}
+
+impl BlendMode {
+    /// Returns the index (`0..4`) of this blend mode for renderer pipeline lookup.
+    #[inline]
+    pub(crate) fn index(self) -> usize {
+        match self {
+            BlendMode::SourceOver => 0,
+            BlendMode::Additive => 1,
+            BlendMode::Multiply => 2,
+            BlendMode::Screen => 3,
+        }
+    }
+}
+
+/// Opaque handle to a GPU texture uploaded via [`crate::CanvasRenderer::register_image`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ImageId(pub u32);

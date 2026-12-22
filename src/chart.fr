@@ -1,0 +1,554 @@
+//! Ready-to-use game and telemetry charts built directly on [`crate::Canvas`]:
+//! line/area charts, rounded bar charts, donut/pie charts, and RPG radar charts.
+
+use math::Vec2;
+
+use crate::{
+    canvas::Canvas,
+    paint::{Color, Paint, Rect, StrokeStyle, TextAlign, TextBaseline},
+    path::Path,
+};
+
+/// Visual styling theme shared across chart helpers.
+#[derive(Clone, Debug)]
+pub struct ChartTheme {
+    /// Gridline color (horizontal & radar web lines).
+    pub grid_color: Color,
+    /// Axis baseline color.
+    pub axis_color: Color,
+    /// Tick and axis label text color.
+    pub label_color: Color,
+    /// Label font size in logical pixels.
+    pub label_size: f32,
+    /// Number of horizontal grid subdivisions (for line/bar charts).
+    pub grid_lines: usize,
+    /// Optional fixed Y-axis `(min, max)` bounds for steady real-time scrolling charts
+    /// (`None` auto-scales to data bounds).
+    pub y_range: Option<(f32, f32)>,
+}
+
+impl Default for ChartTheme {
+    fn default() -> ChartTheme {
+        ChartTheme {
+            grid_color: Color::rgba(0.45, 0.55, 0.75, 0.18),
+            axis_color: Color::rgba(0.55, 0.65, 0.85, 0.35),
+            label_color: Color::rgba(0.72, 0.78, 0.90, 0.90),
+            label_size: 11.5,
+            grid_lines: 4,
+            y_range: None,
+        }
+    }
+}
+
+/// One data series in a [`line_chart`].
+#[derive(Clone, Debug)]
+pub struct LineSeries<'a> {
+    /// Legend label for this series.
+    pub label: &'a str,
+    /// Y-values plotted left-to-right at uniform X intervals.
+    pub values: &'a [f32],
+    /// Stroke color of the curve.
+    pub color: Color,
+    /// Translucent gradient fill opacity under the curve (`0.0` disables area fill).
+    pub fill_alpha: f32,
+    /// Stroke width in logical pixels.
+    pub line_width: f32,
+    /// Whether to draw circular markers on each sample point.
+    pub show_points: bool,
+}
+
+impl<'a> LineSeries<'a> {
+    /// Creates a styled [`LineSeries`] with translucent area fill and crisp 2.2px stroke.
+    pub fn new(label: &'a str, values: &'a [f32], color: Color) -> LineSeries<'a> {
+        LineSeries {
+            label,
+            values,
+            color,
+            fill_alpha: 0.24,
+            line_width: 2.2,
+            show_points: false,
+        }
+    }
+}
+
+/// One bar entry in a [`bar_chart`].
+#[derive(Copy, Clone, Debug)]
+pub struct BarItem<'a> {
+    /// Category label drawn beneath the bar.
+    pub label: &'a str,
+    /// Numeric value determining bar height.
+    pub value: f32,
+    /// Bar fill accent color.
+    pub color: Color,
+}
+
+/// One slice in a [`donut_chart`].
+#[derive(Copy, Clone, Debug)]
+pub struct DonutSlice<'a> {
+    /// Legend label for this slice.
+    pub label: &'a str,
+    /// Positive numeric weight.
+    pub value: f32,
+    /// Slice fill color.
+    pub color: Color,
+}
+
+/// Draws a multi-series line & translucent area chart inside `rect`.
+pub fn line_chart(canvas: &mut Canvas, rect: Rect, series: &[LineSeries<'_>], theme: &ChartTheme) {
+    if rect.width < 40.0 || rect.height < 40.0 || series.is_empty() {
+        return;
+    }
+
+    let pad_l = 42.0f32;
+    let pad_r = 12.0f32;
+    let pad_t = 24.0f32;
+    let pad_b = 22.0f32;
+    let plot = Rect::new(
+        rect.x + pad_l,
+        rect.y + pad_t,
+        (rect.width - pad_l - pad_r).max(10.0),
+        (rect.height - pad_t - pad_b).max(10.0),
+    );
+
+    let grid_n = theme.grid_lines.max(1);
+    let (min_y, max_y) = if let Some((lo, hi)) = theme.y_range {
+        if hi > lo + 1e-4 {
+            (lo, hi)
+        } else {
+            (lo, lo + 1.0)
+        }
+    } else {
+        // Find global Y range across all series
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for s in series.iter() {
+            for &v in s.values.iter() {
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return;
+        }
+        lo = lo.min(0.0);
+        if (hi - lo).abs() < 1e-4 {
+            hi = lo + 1.0;
+        } else {
+            let raw_span = (hi - lo) * 1.08;
+            hi = lo + nice_ceil(raw_span, grid_n);
+        }
+        (lo, hi)
+    };
+    let span_y = max_y - min_y;
+
+    // Draw horizontal dashed gridlines + Y-axis labels
+    canvas.save();
+    canvas.set_text_align(TextAlign::Right);
+    canvas.set_text_baseline(TextBaseline::Middle);
+    let dash_style = StrokeStyle::new(1.0).with_dash(vec![4.0, 4.0], 0.0);
+    for i in 0..=grid_n {
+        let t = (i as f32) / (grid_n as f32);
+        let y = plot.bottom() - t * plot.height;
+        let val = min_y + t * span_y;
+        let mut line = Path::new();
+        line.move_to(plot.x, y);
+        line.line_to(plot.right(), y);
+        let gcol = if i == 0 {
+            theme.axis_color
+        } else {
+            theme.grid_color
+        };
+        if i == 0 {
+            canvas.stroke_path(&line, Paint::Solid(gcol), &StrokeStyle::new(1.0));
+        } else {
+            canvas.stroke_path(&line, Paint::Solid(gcol), &dash_style);
+        }
+        let lbl = format_compact(val);
+        canvas.draw_text(&lbl, plot.x - 6.0, y, theme.label_size, theme.label_color);
+    }
+
+    // Legend along top-right of chart rect
+    canvas.set_text_align(TextAlign::Left);
+    canvas.set_text_baseline(TextBaseline::Middle);
+    let mut lx = plot.x;
+    let ly = rect.y + 10.0;
+    for s in series.iter() {
+        canvas.fill_circle(lx + 4.0, ly, 4.0, Paint::Solid(s.color));
+        canvas.draw_text(s.label, lx + 12.0, ly, theme.label_size, theme.label_color);
+        lx += 24.0 + (s.label.len() as f32) * (theme.label_size * 0.62);
+    }
+
+    // Plot each series clipped cleanly to the plot area
+    canvas.save();
+    canvas.clip_rect(plot.inset(-4.0));
+    for s in series.iter() {
+        if s.values.len() < 2 {
+            continue;
+        }
+        let n = s.values.len();
+        let mut curve = Path::new();
+        let mut area = Path::new();
+        for (i, &val) in s.values.iter().enumerate() {
+            let tx = (i as f32) / ((n - 1) as f32);
+            let ty = ((val - min_y) / span_y).clamp(0.0, 1.0);
+            let px = plot.x + tx * plot.width;
+            let py = plot.bottom() - ty * plot.height;
+            if i == 0 {
+                curve.move_to(px, py);
+                area.move_to(px, plot.bottom());
+                area.line_to(px, py);
+            } else {
+                curve.line_to(px, py);
+                area.line_to(px, py);
+            }
+        }
+        area.line_to(plot.right(), plot.bottom());
+        area.close();
+
+        if s.fill_alpha > 0.005 {
+            let fill_paint = Paint::linear_gradient(
+                plot.x,
+                plot.y,
+                plot.x,
+                plot.bottom(),
+                s.color.with_alpha(s.fill_alpha),
+                s.color.with_alpha(0.01),
+            );
+            canvas.fill_path(&area, fill_paint);
+        }
+
+        canvas.stroke_path(
+            &curve,
+            Paint::Solid(s.color),
+            &StrokeStyle::round(s.line_width),
+        );
+
+        if s.show_points {
+            for (i, &val) in s.values.iter().enumerate() {
+                let tx = (i as f32) / ((n - 1) as f32);
+                let ty = ((val - min_y) / span_y).clamp(0.0, 1.0);
+                let px = plot.x + tx * plot.width;
+                let py = plot.bottom() - ty * plot.height;
+                canvas.fill_circle(px, py, 3.2, Paint::Solid(s.color));
+            }
+        }
+    }
+    canvas.restore();
+    canvas.restore();
+}
+
+/// Draws a vertical rounded bar chart with gridlines and value labels inside `rect`.
+pub fn bar_chart(canvas: &mut Canvas, rect: Rect, bars: &[BarItem<'_>], theme: &ChartTheme) {
+    if rect.width < 40.0 || rect.height < 40.0 || bars.is_empty() {
+        return;
+    }
+
+    let pad_l = 36.0f32;
+    let pad_r = 10.0f32;
+    let pad_t = 22.0f32;
+    let pad_b = 24.0f32;
+    let plot = Rect::new(
+        rect.x + pad_l,
+        rect.y + pad_t,
+        (rect.width - pad_l - pad_r).max(10.0),
+        (rect.height - pad_t - pad_b).max(10.0),
+    );
+
+    let grid_n = theme.grid_lines.max(1);
+    let max_v = if let Some((_, hi)) = theme.y_range {
+        hi.max(0.001)
+    } else {
+        let mut mv = 0.001f32;
+        for b in bars.iter() {
+            if b.value > mv {
+                mv = b.value;
+            }
+        }
+        nice_ceil(mv * 1.06, grid_n)
+    };
+
+    canvas.save();
+    canvas.set_text_align(TextAlign::Right);
+    canvas.set_text_baseline(TextBaseline::Middle);
+    for i in 0..=grid_n {
+        let t = (i as f32) / (grid_n as f32);
+        let y = plot.bottom() - t * plot.height;
+        let col = if i == 0 {
+            theme.axis_color
+        } else {
+            theme.grid_color
+        };
+        canvas.draw_line(plot.x, y, plot.right(), y, col, 1.0);
+        canvas.draw_text(
+            &format_compact(t * max_v),
+            plot.x - 6.0,
+            y,
+            theme.label_size,
+            theme.label_color,
+        );
+    }
+
+    let slot_w = plot.width / (bars.len() as f32);
+    let bar_w = (slot_w * 0.56).clamp(6.0, 46.0);
+    canvas.set_text_align(TextAlign::Center);
+
+    for (i, b) in bars.iter().enumerate() {
+        let cx = plot.x + ((i as f32) + 0.5) * slot_w;
+        let h = ((b.value.max(0.0) / max_v) * plot.height).max(2.0);
+        let brect = Rect::new(cx - bar_w * 0.5, plot.bottom() - h, bar_w, h);
+        let paint = Paint::linear_gradient(
+            brect.x,
+            brect.y,
+            brect.x,
+            brect.bottom(),
+            b.color,
+            b.color.mul_alpha(0.55),
+        );
+        canvas.fill_round_rect(brect, (bar_w * 0.22).min(6.0), paint);
+
+        canvas.set_text_baseline(TextBaseline::Bottom);
+        canvas.draw_text(
+            &format_compact(b.value),
+            cx,
+            brect.y - 4.0,
+            theme.label_size,
+            Color::WHITE.mul_alpha(0.9),
+        );
+
+        canvas.set_text_baseline(TextBaseline::Top);
+        canvas.draw_text(
+            b.label,
+            cx,
+            plot.bottom() + 6.0,
+            theme.label_size,
+            theme.label_color,
+        );
+    }
+    canvas.restore();
+}
+
+/// Draws a donut (or pie when `inner_ratio == 0.0`) chart with a side legend inside `rect`.
+pub fn donut_chart(
+    canvas: &mut Canvas,
+    rect: Rect,
+    slices: &[DonutSlice<'_>],
+    inner_ratio: f32,
+    theme: &ChartTheme,
+) {
+    if rect.width < 60.0 || rect.height < 60.0 || slices.is_empty() {
+        return;
+    }
+    let mut total = 0.0f32;
+    for s in slices.iter() {
+        if s.value > 0.0 {
+            total += s.value;
+        }
+    }
+    if total <= 1e-6 {
+        return;
+    }
+
+    let legend_w = (rect.width * 0.42).clamp(80.0, 150.0);
+    let chart_w = (rect.width - legend_w).max(40.0);
+    let outer_r = (chart_w.min(rect.height) * 0.44).max(16.0);
+    let inner_r = outer_r * inner_ratio.clamp(0.0, 0.85);
+    let cx = rect.x + chart_w * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+
+    let mut angle = -std::f32::consts::FRAC_PI_2;
+    let gap = if slices.len() > 1 { 0.03f32 } else { 0.0 };
+
+    for s in slices.iter() {
+        if s.value <= 0.0 {
+            continue;
+        }
+        let sweep = (s.value / total) * std::f32::consts::TAU;
+        let a0 = angle + gap * 0.5;
+        let a1 = (angle + sweep - gap * 0.5).max(a0 + 0.01);
+        let steps = ((sweep * 20.0).ceil() as usize).clamp(8, 64);
+
+        let mut path = Path::new();
+        for i in 0..=steps {
+            let t = (i as f32) / (steps as f32);
+            let a = a0 + (a1 - a0) * t;
+            let px = cx + a.cos() * outer_r;
+            let py = cy + a.sin() * outer_r;
+            if i == 0 {
+                path.move_to(px, py);
+            } else {
+                path.line_to(px, py);
+            }
+        }
+        if inner_r > 1.0 {
+            for i in 0..=steps {
+                let t = 1.0 - (i as f32) / (steps as f32);
+                let a = a0 + (a1 - a0) * t;
+                path.line_to(cx + a.cos() * inner_r, cy + a.sin() * inner_r);
+            }
+        } else {
+            path.line_to(cx, cy);
+        }
+        path.close();
+        canvas.fill_path(&path, Paint::Solid(s.color));
+        angle += sweep;
+    }
+
+    // Center total readout when donut hole is wide enough
+    canvas.save();
+    if inner_r >= 20.0 {
+        canvas.set_text_align(TextAlign::Center);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.draw_text(
+            &format_compact(total),
+            cx,
+            cy,
+            (theme.label_size * 1.35).min(inner_r * 0.65),
+            Color::WHITE,
+        );
+    }
+
+    // Right-hand legend
+    let lx = rect.x + chart_w + 10.0;
+    let row_h = (theme.label_size + 10.0).max(20.0);
+    let start_y = cy - ((slices.len() as f32) * row_h) * 0.5 + row_h * 0.5;
+    canvas.set_text_align(TextAlign::Left);
+    canvas.set_text_baseline(TextBaseline::Middle);
+    for (i, s) in slices.iter().enumerate() {
+        let ry = start_y + (i as f32) * row_h;
+        let pct = ((s.value.max(0.0) / total) * 100.0).round() as u32;
+        canvas.fill_round_rect(
+            Rect::new(lx, ry - 4.5, 9.0, 9.0),
+            2.5,
+            Paint::Solid(s.color),
+        );
+        canvas.draw_text(
+            &format!("{} {}%", s.label, pct),
+            lx + 14.0,
+            ry,
+            theme.label_size,
+            theme.label_color,
+        );
+    }
+    canvas.restore();
+}
+
+/// Draws a spider / radar stat chart (ideal for RPG character attributes) inside `rect`.
+///
+/// `values` should be normalized to `0.0..=1.0`, matching `axes.len()` (`>= 3`).
+pub fn radar_chart(
+    canvas: &mut Canvas,
+    rect: Rect,
+    axes: &[&str],
+    values: &[f32],
+    color: Color,
+    theme: &ChartTheme,
+) {
+    let n = axes.len().min(values.len());
+    if n < 3 || rect.width < 60.0 || rect.height < 60.0 {
+        return;
+    }
+
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    let radius = (rect.width.min(rect.height) * 0.36).max(16.0);
+    let rings = 4usize;
+
+    // Concentric polygon web rings
+    for r_i in 1..=rings {
+        let rr = radius * ((r_i as f32) / (rings as f32));
+        let mut ring = Path::new();
+        for i in 0..n {
+            let a =
+                -std::f32::consts::FRAC_PI_2 + ((i as f32) / (n as f32)) * std::f32::consts::TAU;
+            let px = cx + a.cos() * rr;
+            let py = cy + a.sin() * rr;
+            if i == 0 {
+                ring.move_to(px, py);
+            } else {
+                ring.line_to(px, py);
+            }
+        }
+        ring.close();
+        let col = if r_i == rings {
+            theme.axis_color
+        } else {
+            theme.grid_color
+        };
+        canvas.stroke_path(&ring, Paint::Solid(col), &StrokeStyle::new(1.0));
+    }
+
+    // Radial spokes + axis labels
+    canvas.save();
+    canvas.set_text_align(TextAlign::Center);
+    canvas.set_text_baseline(TextBaseline::Middle);
+    let mut stat_pts: Vec<Vec2> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = -std::f32::consts::FRAC_PI_2 + ((i as f32) / (n as f32)) * std::f32::consts::TAU;
+        let ox = cx + a.cos() * radius;
+        let oy = cy + a.sin() * radius;
+        canvas.draw_line(cx, cy, ox, oy, theme.grid_color, 1.0);
+
+        let lx = cx + a.cos() * (radius + 16.0);
+        let ly = cy + a.sin() * (radius + 14.0);
+        canvas.draw_text(axes[i], lx, ly, theme.label_size, theme.label_color);
+
+        let v = values[i].clamp(0.0, 1.0);
+        stat_pts.push(Vec2::new(
+            cx + a.cos() * radius * v,
+            cy + a.sin() * radius * v,
+        ));
+    }
+
+    // Translucent stat polygon + glowing outline + vertex dots
+    let mut poly = Path::new();
+    poly.polygon(&stat_pts);
+    canvas.fill_path(&poly, Paint::Solid(color.with_alpha(0.28)));
+    canvas.stroke_path(&poly, Paint::Solid(color), &StrokeStyle::round(2.2));
+    for p in stat_pts.iter() {
+        canvas.fill_circle(p.x, p.y, 3.5, Paint::Solid(color));
+    }
+    canvas.restore();
+}
+
+fn nice_ceil(range: f32, steps: usize) -> f32 {
+    if range <= 0.0 || !range.is_finite() {
+        return 1.0;
+    }
+    let n = (steps.max(1)) as f32;
+    let raw_step = range / n;
+    let exp = raw_step.log10().floor();
+    let mag = 10.0f32.powf(exp);
+    let frac = raw_step / mag;
+    let nice_frac = if frac <= 1.0 {
+        1.0
+    } else if frac <= 2.0 {
+        2.0
+    } else if frac <= 2.5 {
+        2.5
+    } else if frac <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    nice_frac * mag * n
+}
+
+fn format_compact(v: f32) -> String {
+    let av = v.abs();
+    if av >= 1000.0 {
+        let k = v / 1000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{:.0}k", k)
+        } else {
+            format!("{:.1}k", k)
+        }
+    } else if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v)
+    } else {
+        format!("{:.1}", v)
+    }
+}

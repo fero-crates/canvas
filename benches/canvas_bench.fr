@@ -1,0 +1,200 @@
+use std::bench::{Bencher, black_box};
+
+use canvas::{
+    chart::{
+        BarItem, ChartTheme, DonutSlice, LineSeries, bar_chart, donut_chart, line_chart,
+        radar_chart,
+    },
+    prelude::*,
+};
+use math::Vec2;
+
+#[bench]
+fn bench_fill_concave_star_path(b: &mut Bencher) {
+    let mut pts = Vec::with_capacity(20);
+    for i in 0..20 {
+        let a = ((i as f32) / 20.0) * std::f32::consts::TAU;
+        let r = if (i & 1) == 0 { 90.0 } else { 36.0 };
+        pts.push(Vec2::new(200.0 + a.cos() * r, 200.0 + a.sin() * r));
+    }
+    let mut star = Path::new();
+    star.polygon(&pts);
+    let paint = Paint::linear_gradient(110.0, 110.0, 290.0, 290.0, Color::GOLD, Color::MAGENTA);
+    let mut ctx = Canvas::new(400.0, 400.0);
+
+    b.iter(|| {
+        ctx.begin_frame(400.0, 400.0);
+        ctx.fill_path(black_box(&star), paint.clone());
+        black_box(ctx.path_vertex_count());
+    });
+}
+
+#[bench]
+fn bench_fill_polygon_with_hole(b: &mut Bencher) {
+    let mut ring = Path::new();
+    ring.circle(200.0, 200.0, 90.0);
+    ring.circle(200.0, 200.0, 48.0);
+    let paint = Paint::color(Color::CYAN);
+    let mut ctx = Canvas::new(400.0, 400.0);
+
+    b.iter(|| {
+        ctx.begin_frame(400.0, 400.0);
+        ctx.fill_path_with_rule(black_box(&ring), paint.clone(), FillRule::EvenOdd);
+        black_box(ctx.path_vertex_count());
+    });
+}
+
+#[bench]
+fn bench_stroke_cubic_bezier_dashed(b: &mut Bencher) {
+    let mut curve = Path::new();
+    curve.move_to(20.0, 200.0);
+    curve.cubic_to(140.0, 20.0, 260.0, 380.0, 380.0, 200.0);
+    let style = StrokeStyle::round(4.0).with_dash(vec![12.0, 6.0], 0.0);
+    let mut ctx = Canvas::new(400.0, 400.0);
+
+    b.iter(|| {
+        ctx.begin_frame(400.0, 400.0);
+        ctx.stroke_path(black_box(&curve), Paint::color(Color::CYAN), &style);
+        black_box(ctx.path_vertex_count());
+    });
+}
+
+#[bench]
+fn bench_sdf_100_cards_batch(b: &mut Bencher) {
+    let mut ctx = Canvas::new(1280.0, 800.0);
+    b.iter(|| {
+        ctx.begin_frame(1280.0, 800.0);
+        for i in 0..100 {
+            let x = ((i % 10) as f32) * 124.0 + 16.0;
+            let y = ((i / 10) as f32) * 76.0 + 16.0;
+            let r = Rect::new(x, y, 112.0, 64.0);
+            ctx.fill_round_rect(r, 10.0, Paint::color(Color::hex(0x141C30)));
+            ctx.stroke_round_rect(r, 10.0, Paint::color(Color::CYAN.with_alpha(0.3)), 1.0);
+        }
+        black_box(ctx.sdf_quad_count());
+    });
+}
+
+#[bench]
+fn bench_dashboard_charts_frame(b: &mut Bencher) {
+    let mut dps = Vec::with_capacity(48);
+    let mut heal = Vec::with_capacity(48);
+    for i in 0..48 {
+        let x = (i as f32) * 0.25;
+        dps.push(480.0 + 200.0 * x.sin());
+        heal.push(260.0 + 120.0 * x.cos());
+    }
+    let series = [
+        LineSeries::new("DPS", &dps, Color::CYAN),
+        LineSeries::new("Heal", &heal, Color::GOLD),
+    ];
+    let bars = [
+        BarItem {
+            label: "Mage",
+            value: 920.0,
+            color: Color::CYAN,
+        },
+        BarItem {
+            label: "Rogue",
+            value: 780.0,
+            color: Color::MAGENTA,
+        },
+        BarItem {
+            label: "Knight",
+            value: 640.0,
+            color: Color::GOLD,
+        },
+        BarItem {
+            label: "Ranger",
+            value: 850.0,
+            color: Color::GREEN,
+        },
+    ];
+    let slices = [
+        DonutSlice {
+            label: "Epic",
+            value: 34.0,
+            color: Color::MAGENTA,
+        },
+        DonutSlice {
+            label: "Rare",
+            value: 46.0,
+            color: Color::CYAN,
+        },
+        DonutSlice {
+            label: "Gold",
+            value: 28.0,
+            color: Color::GOLD,
+        },
+        DonutSlice {
+            label: "Relic",
+            value: 16.0,
+            color: Color::GREEN,
+        },
+    ];
+    let axes = ["ATK", "DEF", "SPD", "INT", "CRT", "VIT"];
+    let stats = [0.88, 0.64, 0.92, 0.74, 0.82, 0.70];
+    let theme = ChartTheme::default();
+    let mut ctx = Canvas::new(1280.0, 800.0);
+
+    b.iter(|| {
+        ctx.begin_frame(1280.0, 800.0);
+        line_chart(
+            &mut ctx,
+            Rect::new(20.0, 20.0, 720.0, 340.0),
+            &series,
+            &theme,
+        );
+        radar_chart(
+            &mut ctx,
+            Rect::new(760.0, 20.0, 500.0, 340.0),
+            &axes,
+            &stats,
+            Color::MAGENTA,
+            &theme,
+        );
+        bar_chart(
+            &mut ctx,
+            Rect::new(20.0, 380.0, 420.0, 380.0),
+            &bars,
+            &theme,
+        );
+        donut_chart(
+            &mut ctx,
+            Rect::new(460.0, 380.0, 380.0, 380.0),
+            &slices,
+            0.56,
+            &theme,
+        );
+        black_box(ctx.draw_batch_count());
+    });
+}
+
+#[cfg(feature = "software")]
+#[bench]
+fn bench_software_render_256x256(b: &mut Bencher) {
+    let mut ctx = Canvas::new(256.0, 256.0);
+    ctx.fill_rect(
+        Rect::new(0.0, 0.0, 256.0, 256.0),
+        Paint::linear_gradient(
+            0.0,
+            0.0,
+            256.0,
+            256.0,
+            Color::hex(0x0B1020),
+            Color::hex(0x162440),
+        ),
+    );
+    ctx.fill_round_rect(
+        Rect::new(24.0, 24.0, 208.0, 208.0),
+        16.0,
+        Paint::color(Color::CYAN.with_alpha(0.35)),
+    );
+    ctx.fill_circle(128.0, 128.0, 56.0, Paint::color(Color::GOLD));
+    let renderer = SoftwareRenderer::new();
+
+    b.iter(|| {
+        let img = renderer.render(black_box(&ctx), 1.0).unwrap();
+        black_box(img.as_bytes()[0]);
+    });
+}

@@ -1,0 +1,2277 @@
+//! Cross-platform GPU renderer for [`crate::Canvas`] built on [`gpu`] (Metal, DX12, Vulkan, WebGPU)
+//! with analytic SDF quads, anti-aliased tessellated paths, rounded image sprites, and HiDPI text.
+
+use std::collections::HashMap;
+
+#[cfg(feature = "text")]
+use font::{Font, FontCollection, FontId, LayoutOptions, SystemFonts, TextLayout, TextStyle};
+use gpu::{
+    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent,
+    BlendFactor, BlendOperation, BlendState, Buffer, BufferBindingType, BufferDescriptor,
+    BufferUsages, ColorTargetState, ColorWrites, CommandEncoderDescriptor, Device, Extent3d,
+    FilterMode, FragmentState, LoadOp, MultisampleState, Origin3d, PipelineLayout,
+    PipelineLayoutDescriptor, PrimitiveState, Queue, RenderPass, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType,
+    SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat,
+    VertexState, VertexStepMode,
+};
+#[cfg(feature = "text")]
+use math::Vec2;
+#[cfg(feature = "text")]
+use text::atlas::{GlyphAtlas, GlyphCacheKey};
+
+#[cfg(feature = "text")]
+use crate::paint::{TextAlign, TextBaseline};
+use crate::{
+    canvas::{Canvas, DrawBatch, LayoutStore, TextCmd},
+    error::{CanvasError, CanvasResult},
+    paint::{BlendMode, ImageId},
+};
+
+const SDF_STRIDE: u64 = 112; // 7 * vec4<f32>
+const PATH_STRIDE: u64 = 48; // pos(2) + edge(2) + color(4) + clip(4)
+const PATTERN_STRIDE: u64 = 64; // pos(2) + edge(2) + pat_a(4) + pat_b(4) + clip(4)
+const IMAGE_STRIDE: u64 = 80; // 5 * vec4<f32>
+#[cfg(feature = "text")]
+const TEXT_STRIDE: u64 = 64; // 4 * vec4<f32>
+
+// ---------------------------------------------------------------------------
+// Pure WGSL Shaders (100% compatible with Metal MSL, Vulkan SPIR-V, DX12 HLSL)
+// ---------------------------------------------------------------------------
+
+const SDF_WGSL: &str = r#"
+struct Viewport {
+    size_inv: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
+@group(1) @binding(1) var clip_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_local: vec4<f32>,
+    @location(1) size_gy1: vec4<f32>,
+    @location(2) params: vec4<f32>,
+    @location(3) color0: vec4<f32>,
+    @location(4) color1: vec4<f32>,
+    @location(5) grad_a: vec4<f32>,
+    @location(6) clip: vec4<f32>,
+};
+
+fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn mix4(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> {
+    return vec4<f32>(
+        mix(a.x, b.x, t),
+        mix(a.y, b.y, t),
+        mix(a.z, b.z, t),
+        mix(a.w, b.w, t),
+    );
+}
+
+fn fast_atan2(y: f32, x: f32) -> f32 {
+    let ax = abs(x);
+    let ay = abs(y);
+    let mx = max(ax, ay);
+    if mx < 0.00001 {
+        return 0.0;
+    }
+    let z = min(ax, ay) / mx;
+    let z2 = z * z;
+    var a = z * (0.999866 + z2 * (-0.3302995 + z2 * (0.180141 + z2 * (-0.085133 + z2 * 0.0208351))));
+    if ay > ax {
+        a = 1.5707963 - a;
+    }
+    if x < 0.0 {
+        a = 3.1415926 - a;
+    }
+    if y < 0.0 {
+        a = -a;
+    }
+    return a;
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) params: vec4<f32>,
+    @location(2) color0: vec4<f32>,
+    @location(3) color1: vec4<f32>,
+    @location(4) grad_a: vec4<f32>,
+    @location(5) grad_b: vec4<f32>,
+    @location(6) clip: vec4<f32>,
+) -> VsOut {
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let c = corners[vid];
+    let wx = rect.x + c.x * rect.z;
+    let wy = rect.y + c.y * rect.w;
+    let ndc_x = wx * vp.size_inv.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - wy * vp.size_inv.w * 2.0;
+
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out_v.world_local = vec4<f32>(wx, wy, c.x * rect.z, c.y * rect.w);
+    out_v.size_gy1 = vec4<f32>(rect.z, rect.w, grad_b.x, 0.0);
+    out_v.params = params;
+    out_v.color0 = color0;
+    out_v.color1 = color1;
+    out_v.grad_a = grad_a;
+    out_v.clip = clip;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let wx = frag.world_local.x;
+    let wy = frag.world_local.y;
+    let mask_v = textureSample(clip_mask_tex, clip_smp, vec2<f32>(wx * vp.size_inv.z, wy * vp.size_inv.w)).x;
+    if wx < frag.clip.x || wy < frag.clip.y || wx > frag.clip.z || wy > frag.clip.w {
+        discard;
+    }
+
+    let lx = frag.world_local.z;
+    let ly = frag.world_local.w;
+    let w = frag.size_gy1.x;
+    let h = frag.size_gy1.y;
+    let rad = frag.params.x;
+    let sw = frag.params.y;
+    let blur = frag.params.z;
+    let kind = frag.params.w;
+
+    var cov = 0.0;
+    if kind >= 1.5 {
+        let pad = blur * 1.5;
+        let iw = max(w - pad * 2.0, 1.0);
+        let ih = max(h - pad * 2.0, 1.0);
+        let qx = abs(lx - w * 0.5) - (iw * 0.5 - rad);
+        let qy = abs(ly - h * 0.5) - (ih * 0.5 - rad);
+        let ox = max(qx, 0.0);
+        let oy = max(qy, 0.0);
+        let dist = sqrt(ox * ox + oy * oy) + min(max(qx, qy), 0.0) - rad;
+        let t = clamp(1.0 - (dist + blur * 0.35) / (blur * 1.75), 0.0, 1.0);
+        cov = t * t * (3.0 - 2.0 * t);
+    } else {
+        let qx = abs(lx - w * 0.5) - (w * 0.5 - rad);
+        let qy = abs(ly - h * 0.5) - (h * 0.5 - rad);
+        let ox = max(qx, 0.0);
+        let oy = max(qy, 0.0);
+        let dist = sqrt(ox * ox + oy * oy) + min(max(qx, qy), 0.0) - rad;
+        if kind < 0.5 {
+            cov = sstep(0.65, -0.65, dist);
+        } else {
+            let half_sw = sw * 0.5;
+            let ring_d = abs(dist + half_sw) - half_sw;
+            cov = sstep(0.65, -0.65, ring_d);
+        }
+    }
+
+    cov = cov * mask_v;
+    if cov < 0.004 {
+        discard;
+    }
+
+    let gmode = frag.grad_a.x;
+    var col = frag.color0;
+    if gmode > 0.5 && gmode < 1.5 {
+        let gx0 = frag.grad_a.y;
+        let gy0 = frag.grad_a.z;
+        let dx = frag.grad_a.w - gx0;
+        let dy = frag.size_gy1.z - gy0;
+        let len2 = dx * dx + dy * dy + 0.0001;
+        let t = clamp(((wx - gx0) * dx + (wy - gy0) * dy) / len2, 0.0, 1.0);
+        col = mix4(frag.color0, frag.color1, t);
+    } else if gmode >= 1.5 && gmode < 2.5 {
+        let cx = frag.grad_a.y;
+        let cy = frag.grad_a.z;
+        let gr = max(frag.grad_a.w, 0.001);
+        let dx = wx - cx;
+        let dy = wy - cy;
+        let t = clamp(sqrt(dx * dx + dy * dy) / gr, 0.0, 1.0);
+        col = mix4(frag.color0, frag.color1, t);
+    } else if gmode >= 2.5 {
+        let cx = frag.grad_a.y;
+        let cy = frag.grad_a.z;
+        let start_ang = frag.grad_a.w;
+        var t = (fast_atan2(wy - cy, wx - cx) - start_ang) * 0.15915494;
+        if t < 0.0 {
+            t = t + 1.0;
+        }
+        if t < 0.0 {
+            t = t + 1.0;
+        }
+        if t >= 1.0 {
+            t = t - 1.0;
+        }
+        col = mix4(frag.color0, frag.color1, clamp(t, 0.0, 1.0));
+    }
+
+    let a = col.w * cov;
+    return vec4<f32>(col.x * a, col.y * a, col.z * a, a);
+}
+"#;
+
+const PATH_WGSL: &str = r#"
+struct Viewport {
+    size_inv: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
+@group(1) @binding(1) var clip_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_edge: vec4<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) clip: vec4<f32>,
+};
+
+fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+@vertex
+fn vs_main(
+    @location(0) p: vec2<f32>,
+    @location(1) edge: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+) -> VsOut {
+    let ndc_x = p.x * vp.size_inv.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - p.y * vp.size_inv.w * 2.0;
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out_v.world_edge = vec4<f32>(p.x, p.y, edge.x, edge.y);
+    out_v.color = color;
+    out_v.clip = clip;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let wx = frag.world_edge.x;
+    let wy = frag.world_edge.y;
+    let mask_v = textureSample(clip_mask_tex, clip_smp, vec2<f32>(wx * vp.size_inv.z, wy * vp.size_inv.w)).x;
+    if wx < frag.clip.x || wy < frag.clip.y || wx > frag.clip.z || wy > frag.clip.w {
+        discard;
+    }
+
+    var cov = 1.0;
+    let feather = frag.world_edge.w;
+    if feather > 0.001 {
+        let d = abs(frag.world_edge.z);
+        cov = sstep(1.0, max(1.0 - feather, 0.0), d);
+    }
+    let a = frag.color.w * cov * mask_v;
+    if a < 0.003 {
+        discard;
+    }
+    return vec4<f32>(frag.color.x * a, frag.color.y * a, frag.color.z * a, a);
+}
+"#;
+
+const CLIP_MASK_WGSL: &str = r#"
+struct Viewport {
+    size_inv: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(1) @binding(0) var parent_mask_tex: texture_2d<f32>;
+@group(1) @binding(1) var parent_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_xy: vec2<f32>,
+    @location(1) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) p: vec2<f32>,
+    @location(1) edge: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+) -> VsOut {
+    let ndc_x = p.x * vp.size_inv.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - p.y * vp.size_inv.w * 2.0;
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out_v.world_xy = p;
+    out_v.clip = clip;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let wx = frag.world_xy.x;
+    let wy = frag.world_xy.y;
+    let parent_v = textureSample(parent_mask_tex, parent_smp, vec2<f32>(wx * vp.size_inv.z, wy * vp.size_inv.w)).x;
+    if wx < frag.clip.x || wy < frag.clip.y || wx > frag.clip.z || wy > frag.clip.w {
+        discard;
+    }
+    return vec4<f32>(parent_v, parent_v, parent_v, 1.0);
+}
+"#;
+
+const PATTERN_WGSL: &str = r#"
+struct Viewport {
+    size_inv: vec4<f32>,
+};
+
+struct ImageInfo {
+    size_inv: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(0) @binding(1) var pat_tex: texture_2d<f32>;
+@group(0) @binding(2) var pat_smp: sampler;
+@group(0) @binding(3) var<uniform> img_info: ImageInfo;
+@group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
+@group(1) @binding(1) var clip_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_edge: vec4<f32>,
+    @location(1) pat_a: vec4<f32>,
+    @location(2) pat_b: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+};
+
+fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+@vertex
+fn vs_main(
+    @location(0) p: vec2<f32>,
+    @location(1) edge: vec2<f32>,
+    @location(2) pat_a: vec4<f32>,
+    @location(3) pat_b: vec4<f32>,
+    @location(4) clip: vec4<f32>,
+) -> VsOut {
+    let ndc_x = p.x * vp.size_inv.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - p.y * vp.size_inv.w * 2.0;
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out_v.world_edge = vec4<f32>(p.x, p.y, edge.x, edge.y);
+    out_v.pat_a = pat_a;
+    out_v.pat_b = pat_b;
+    out_v.clip = clip;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let wx = frag.world_edge.x;
+    let wy = frag.world_edge.y;
+    let u = (wx - frag.pat_a.x) * frag.pat_a.z * img_info.size_inv.z;
+    let v = (wy - frag.pat_a.y) * frag.pat_a.w * img_info.size_inv.w;
+    let texel = textureSample(pat_tex, pat_smp, vec2<f32>(u, v));
+    let mask_v = textureSample(clip_mask_tex, clip_smp, vec2<f32>(wx * vp.size_inv.z, wy * vp.size_inv.w)).x;
+
+    if wx < frag.clip.x || wy < frag.clip.y || wx > frag.clip.z || wy > frag.clip.w {
+        discard;
+    }
+
+    let rmode = frag.pat_b.y;
+    if rmode > 0.5 && rmode < 1.5 {
+        if v < 0.0 || v > 1.0 {
+            discard;
+        }
+    } else if rmode >= 1.5 && rmode < 2.5 {
+        if u < 0.0 || u > 1.0 {
+            discard;
+        }
+    } else if rmode >= 2.5 {
+        if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+            discard;
+        }
+    }
+
+    var cov = 1.0;
+    let feather = frag.world_edge.w;
+    if feather > 0.001 {
+        let d = abs(frag.world_edge.z);
+        cov = sstep(1.0, max(1.0 - feather, 0.0), d);
+    }
+    let a = texel.w * frag.pat_b.x * cov * mask_v;
+    if a < 0.003 {
+        discard;
+    }
+    return vec4<f32>(texel.x * a, texel.y * a, texel.z * a, a);
+}
+"#;
+
+const IMAGE_WGSL: &str = r#"
+struct Viewport {
+    size_inv: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(0) @binding(1) var img_tex: texture_2d<f32>;
+@group(0) @binding(2) var img_smp: sampler;
+@group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
+@group(1) @binding(1) var clip_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) world_local: vec4<f32>,
+    @location(2) size_rad: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+    @location(4) clip: vec4<f32>,
+};
+
+fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+    @location(4) extra: vec4<f32>,
+) -> VsOut {
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let c = corners[vid];
+    let wx = rect.x + c.x * rect.z;
+    let wy = rect.y + c.y * rect.w;
+    let ndc_x = wx * vp.size_inv.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - wy * vp.size_inv.w * 2.0;
+
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out_v.uv = vec2<f32>(mix(uv_rect.x, uv_rect.z, c.x), mix(uv_rect.y, uv_rect.w, c.y));
+    out_v.world_local = vec4<f32>(wx, wy, c.x * rect.z, c.y * rect.w);
+    out_v.size_rad = vec4<f32>(rect.z, rect.w, extra.x, 0.0);
+    out_v.tint = tint;
+    out_v.clip = clip;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(img_tex, img_smp, frag.uv);
+    let wx = frag.world_local.x;
+    let wy = frag.world_local.y;
+    let mask_v = textureSample(clip_mask_tex, clip_smp, vec2<f32>(wx * vp.size_inv.z, wy * vp.size_inv.w)).x;
+    if wx < frag.clip.x || wy < frag.clip.y || wx > frag.clip.z || wy > frag.clip.w {
+        discard;
+    }
+
+    var cov = 1.0;
+    let rad = frag.size_rad.z;
+    if rad > 0.25 {
+        let w = frag.size_rad.x;
+        let h = frag.size_rad.y;
+        let qx = abs(frag.world_local.z - w * 0.5) - (w * 0.5 - rad);
+        let qy = abs(frag.world_local.w - h * 0.5) - (h * 0.5 - rad);
+        let ox = max(qx, 0.0);
+        let oy = max(qy, 0.0);
+        let dist = sqrt(ox * ox + oy * oy) + min(max(qx, qy), 0.0) - rad;
+        cov = sstep(0.65, -0.65, dist);
+    }
+
+    let out_c = texel * frag.tint;
+    let a = out_c.w * cov * mask_v;
+    if a < 0.004 {
+        discard;
+    }
+    return vec4<f32>(out_c.x * a, out_c.y * a, out_c.z * a, a);
+}
+"#;
+
+#[cfg(feature = "text")]
+const TEXT_WGSL: &str = r#"
+struct Viewport {
+    size_inv: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(0) @binding(1) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(2) var atlas_smp: sampler;
+@group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
+@group(1) @binding(1) var clip_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) world_px: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+) -> VsOut {
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let c = corners[vid];
+    let wx = rect.x + c.x * rect.z;
+    let wy = rect.y + c.y * rect.w;
+    let ndc_x = wx * vp.size_inv.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - wy * vp.size_inv.w * 2.0;
+
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out_v.uv = vec2<f32>(mix(uv_rect.x, uv_rect.z, c.x), mix(uv_rect.y, uv_rect.w, c.y));
+    out_v.world_px = vec2<f32>(wx, wy);
+    out_v.color = color;
+    out_v.clip = clip;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let cov = textureSample(atlas_tex, atlas_smp, frag.uv).x;
+    let mask_v = textureSample(
+        clip_mask_tex,
+        clip_smp,
+        vec2<f32>(frag.world_px.x * vp.size_inv.z, frag.world_px.y * vp.size_inv.w),
+    ).x;
+    if frag.world_px.x < frag.clip.x
+        || frag.world_px.y < frag.clip.y
+        || frag.world_px.x > frag.clip.z
+        || frag.world_px.y > frag.clip.w
+    {
+        discard;
+    }
+    let a = cov * frag.color.w * mask_v;
+    if a < 0.004 {
+        discard;
+    }
+    return vec4<f32>(frag.color.x * a, frag.color.y * a, frag.color.z * a, a);
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// TextLayer abstraction (enabled with `text` feature, zero-size no-op otherwise)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "text")]
+struct TextLayer {
+    bgl: BindGroupLayout,
+    bg: BindGroup,
+    pipelines: Vec<RenderPipeline>,
+    buf: Buffer,
+    cap: usize,
+    atlas: GlyphAtlas,
+    atlas_generation: u64,
+    fonts: FontCollection,
+    staging: Vec<u8>,
+    total_glyphs: u32,
+}
+
+#[cfg(feature = "text")]
+impl TextLayer {
+    fn new(
+        device: &Device,
+        vp_buf: &Buffer,
+        clip_bgl: &BindGroupLayout,
+        target_format: TextureFormat,
+    ) -> CanvasResult<TextLayer> {
+        let atlas =
+            GlyphAtlas::new(device, 1024, 4096).map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let gen = atlas.generation();
+        let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("canvas_text_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
+            ],
+        });
+        let bg = build_text_bg(device, &bgl, vp_buf, &atlas)?;
+        let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("canvas_text_pl"),
+            bind_group_layouts: &[&bgl, clip_bgl],
+        });
+        let shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("canvas_text_wgsl"),
+                source: ShaderSource::Wgsl(TEXT_WGSL),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 3,
+            },
+        ];
+        let vbl = [VertexBufferLayout {
+            array_stride: TEXT_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: &attrs,
+        }];
+        let pipelines = build_blend_pipelines(
+            device,
+            "canvas_text_pipe",
+            &pl,
+            &shader,
+            &vbl,
+            target_format,
+        )?;
+        let cap = 512usize;
+        let buf = create_vertex_buf(device, "canvas_text_buf", (cap as u64) * TEXT_STRIDE)?;
+        Ok(TextLayer {
+            bgl,
+            bg,
+            pipelines,
+            buf,
+            cap,
+            atlas,
+            atlas_generation: gen,
+            fonts: FontCollection::new(),
+            staging: Vec::new(),
+            total_glyphs: 0,
+        })
+    }
+
+    fn begin_prepare(&mut self) {
+        self.staging.clear();
+        self.total_glyphs = 0;
+    }
+
+    fn measure_text(&self, text: &str, size: f32, font_id: u32) -> Vec2 {
+        if text.is_empty() || self.fonts.is_empty() {
+            return Vec2::ZERO;
+        }
+        let style = TextStyle {
+            font_size: size.max(4.0),
+            font_id: FontId(font_id as usize),
+            line_height: None,
+            letter_spacing: 0.0,
+        };
+        let layout = TextLayout::compute(&self.fonts, text, style, LayoutOptions::default());
+        Vec2::new(layout.width(), layout.height())
+    }
+
+    fn push_layout_glyphs(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        layout: &TextLayout,
+        origin_color_clip: (f32, f32, [f32; 4], [f32; 4]),
+        scale_factor: f32,
+    ) -> CanvasResult<()> {
+        let sf = scale_factor.max(0.5);
+        let inv_sf = 1.0 / sf;
+        let (ox, oy, color, clip) = origin_color_clip;
+        for g in layout.glyphs().iter() {
+            let Some(fnt) = self.fonts.get(g.font_id) else {
+                continue;
+            };
+            let key = GlyphCacheKey::new(
+                g.font_id,
+                g.glyph_id,
+                g.font_size * sf,
+                g.subpixel_bin,
+                false,
+            );
+            let cached = self
+                .atlas
+                .get_or_insert(device, queue, fnt, key, 0)
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+            if cached.width == 0 || cached.height == 0 {
+                continue;
+            }
+            let qw = (cached.width as f32) * inv_sf;
+            let qh = (cached.height as f32) * inv_sf;
+            let pen_x = ((ox + g.x) * sf).floor() * inv_sf;
+            let base_y = ((oy + g.baseline_y) * sf).round() * inv_sf;
+            let qx = pen_x + (cached.xmin as f32) * inv_sf;
+            let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * inv_sf;
+
+            for v in [
+                qx,
+                qy,
+                qw,
+                qh,
+                cached.uv_min[0],
+                cached.uv_min[1],
+                cached.uv_max[0],
+                cached.uv_max[1],
+                color[0],
+                color[1],
+                color[2],
+                color[3],
+                clip[0],
+                clip[1],
+                clip[2],
+                clip[3],
+            ] {
+                self.staging.extend_from_slice(&v.to_le_bytes());
+            }
+            self.total_glyphs += 1;
+        }
+        Ok(())
+    }
+
+    fn append_batch(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        cmds: &[TextCmd],
+        scale_factor: f32,
+    ) -> CanvasResult<(u32, u32)> {
+        if self.fonts.is_empty() {
+            return Ok((0, 0));
+        }
+        let start = self.total_glyphs;
+
+        for cmd in cmds.iter() {
+            let style = TextStyle {
+                font_size: cmd.size,
+                font_id: FontId(cmd.font_id as usize),
+                line_height: None,
+                letter_spacing: 0.0,
+            };
+            let layout =
+                TextLayout::compute(&self.fonts, &cmd.text, style, LayoutOptions::default());
+            let ox = match cmd.align {
+                TextAlign::Left => cmd.x,
+                TextAlign::Center => cmd.x - layout.width() * 0.5,
+                TextAlign::Right => cmd.x - layout.width(),
+            };
+            let oy = match cmd.baseline {
+                TextBaseline::Top => cmd.y,
+                TextBaseline::Middle => cmd.y - layout.height() * 0.5,
+                TextBaseline::Bottom => cmd.y - layout.height(),
+            };
+            let clip = [cmd.clip.x, cmd.clip.y, cmd.clip.right(), cmd.clip.bottom()];
+            self.push_layout_glyphs(
+                device,
+                queue,
+                &layout,
+                (ox, oy, cmd.color.to_array(), clip),
+                scale_factor,
+            )?;
+        }
+        Ok((start, self.total_glyphs - start))
+    }
+
+    fn append_layout_batch(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        store: &LayoutStore,
+        range: (usize, usize),
+        scale_factor: f32,
+    ) -> CanvasResult<(u32, u32)> {
+        if self.fonts.is_empty() {
+            return Ok((0, 0));
+        }
+        let start = self.total_glyphs;
+        for cmd in store.cmds[range.0..range.1].iter() {
+            let clip = [cmd.clip.x, cmd.clip.y, cmd.clip.right(), cmd.clip.bottom()];
+            self.push_layout_glyphs(
+                device,
+                queue,
+                &cmd.layout,
+                (cmd.x, cmd.y, cmd.color.to_array(), clip),
+                scale_factor,
+            )?;
+        }
+        Ok((start, self.total_glyphs - start))
+    }
+
+    fn finish_prepare(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        vp_buf: &Buffer,
+    ) -> CanvasResult<()> {
+        if self.atlas.generation() != self.atlas_generation {
+            self.bg = build_text_bg(device, &self.bgl, vp_buf, &self.atlas)?;
+            self.atlas_generation = self.atlas.generation();
+        }
+        if self.total_glyphs > 0 {
+            if (self.total_glyphs as usize) > self.cap {
+                self.cap = (self.total_glyphs as usize).next_power_of_two();
+                self.buf =
+                    create_vertex_buf(device, "canvas_text_buf", (self.cap as u64) * TEXT_STRIDE)?;
+            }
+            queue
+                .write_buffer(&self.buf, 0, &self.staging)
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        }
+        Ok(())
+    }
+
+    fn render(
+        &self,
+        pass: &mut RenderPass,
+        blend: BlendMode,
+        clip_bg: &BindGroup,
+        start: u32,
+        count: u32,
+    ) {
+        pass.set_pipeline(&self.pipelines[blend.index()]);
+        pass.set_bind_group(0, &self.bg);
+        pass.set_bind_group(1, clip_bg);
+        pass.set_vertex_buffer(0, &self.buf, 0);
+        pass.draw(6, count, 0, start);
+    }
+}
+
+#[cfg(not(feature = "text"))]
+struct TextLayer;
+
+#[cfg(not(feature = "text"))]
+impl TextLayer {
+    fn new(
+        _device: &Device,
+        _vp_buf: &Buffer,
+        _clip_bgl: &BindGroupLayout,
+        _target_format: TextureFormat,
+    ) -> CanvasResult<TextLayer> {
+        Ok(TextLayer)
+    }
+    fn begin_prepare(&mut self) {}
+    fn append_batch(
+        &mut self,
+        _device: &Device,
+        _queue: &Queue,
+        _cmds: &[TextCmd],
+        _scale_factor: f32,
+    ) -> CanvasResult<(u32, u32)> {
+        Ok((0, 0))
+    }
+    fn append_layout_batch(
+        &mut self,
+        _device: &Device,
+        _queue: &Queue,
+        _store: &LayoutStore,
+        _range: (usize, usize),
+        _scale_factor: f32,
+    ) -> CanvasResult<(u32, u32)> {
+        Ok((0, 0))
+    }
+    fn finish_prepare(
+        &mut self,
+        _device: &Device,
+        _queue: &Queue,
+        _vp_buf: &Buffer,
+    ) -> CanvasResult<()> {
+        Ok(())
+    }
+    fn render(
+        &self,
+        _pass: &mut RenderPass,
+        _blend: BlendMode,
+        _clip_bg: &BindGroup,
+        _start: u32,
+        _count: u32,
+    ) {
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CanvasRenderer
+// ---------------------------------------------------------------------------
+
+struct GpuImage {
+    _texture: Texture,
+    _view: TextureView,
+    _info_buf: Buffer,
+    bind_group: BindGroup,
+    pattern_bg: BindGroup,
+}
+
+struct ClipMaskTarget {
+    _texture: Texture,
+    view: TextureView,
+    read_bg: BindGroup,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum RenderOp {
+    Sdf {
+        blend: BlendMode,
+        clip_id: u32,
+        start: u32,
+        count: u32,
+    },
+    Path {
+        blend: BlendMode,
+        clip_id: u32,
+        start: u32,
+        count: u32,
+    },
+    Pattern {
+        blend: BlendMode,
+        clip_id: u32,
+        image: ImageId,
+        start: u32,
+        count: u32,
+    },
+    Image {
+        blend: BlendMode,
+        clip_id: u32,
+        image: ImageId,
+        start: u32,
+        count: u32,
+    },
+    Text {
+        blend: BlendMode,
+        clip_id: u32,
+        start: u32,
+        count: u32,
+    },
+}
+
+/// GPU-accelerated 2D canvas renderer supporting analytic SDF shapes, tessellated vector paths,
+/// repeating texture patterns, arbitrary path clipping masks, rounded image sprites, and HiDPI
+/// text in exact painter's order.
+pub struct CanvasRenderer {
+    vp_buf: Buffer,
+    vp_bg: BindGroup,
+    clip_bgl: BindGroupLayout,
+    clip_sampler: Sampler,
+    white_clip_tex: Texture,
+    _white_clip_view: TextureView,
+    white_clip_bg: BindGroup,
+    white_clip_init: bool,
+    clip_pipeline: RenderPipeline,
+    clip_vert_buf: Buffer,
+    clip_vert_cap: usize,
+    clip_masks: Vec<ClipMaskTarget>,
+    sdf_pipelines: Vec<RenderPipeline>,
+    sdf_buf: Buffer,
+    sdf_cap: usize,
+    path_pipelines: Vec<RenderPipeline>,
+    path_buf: Buffer,
+    path_cap: usize,
+    pattern_bgl: BindGroupLayout,
+    pattern_sampler: Sampler,
+    pattern_pipelines: Vec<RenderPipeline>,
+    pattern_buf: Buffer,
+    pattern_cap: usize,
+    image_bgl: BindGroupLayout,
+    image_sampler: Sampler,
+    image_pipelines: Vec<RenderPipeline>,
+    image_buf: Buffer,
+    image_cap: usize,
+    images: HashMap<u32, GpuImage>,
+    next_image_id: u32,
+    text: TextLayer,
+    ops: Vec<RenderOp>,
+}
+
+impl CanvasRenderer {
+    /// Creates a new [`CanvasRenderer`] targeting swapchain or offscreen textures of
+    /// `target_format`.
+    pub fn new(device: &Device, target_format: TextureFormat) -> CanvasResult<CanvasRenderer> {
+        let vp_buf = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("canvas_vp"),
+                size: 16,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        let vp_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("canvas_vp_bgl"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                },
+            }],
+        });
+        let vp_bg = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("canvas_vp_bg"),
+                layout: &vp_bgl,
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &vp_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        // Shared @group(1) clip-mask layout (1x1 white mask when unclipped, R8Unorm mask for
+        // clip(path))
+        let clip_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("canvas_clip_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
+            ],
+        });
+        let clip_sampler = device
+            .create_sampler(&SamplerDescriptor {
+                label: Some("canvas_clip_smp"),
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                ..SamplerDescriptor::default()
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let white_clip_tex = device
+            .create_texture(&TextureDescriptor {
+                label: Some("canvas_white_clip"),
+                size: Extent3d::d2(1, 1),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::R8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let white_clip_view = white_clip_tex
+            .create_view(&TextureViewDescriptor::default())
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let white_clip_bg = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("canvas_white_clip_bg"),
+                layout: &clip_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&white_clip_view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(&clip_sampler),
+                    },
+                ],
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        let vp_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("canvas_vp_pl"),
+            bind_group_layouts: &[&vp_bgl, &clip_bgl],
+        });
+
+        let sdf_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("canvas_sdf_wgsl"),
+                source: ShaderSource::Wgsl(SDF_WGSL),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let sdf_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 3,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 64,
+                shader_location: 4,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 80,
+                shader_location: 5,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 96,
+                shader_location: 6,
+            },
+        ];
+        let sdf_vbl = [VertexBufferLayout {
+            array_stride: SDF_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: &sdf_attrs,
+        }];
+        let sdf_pipelines = build_blend_pipelines(
+            device,
+            "canvas_sdf_pipe",
+            &vp_pl,
+            &sdf_shader,
+            &sdf_vbl,
+            target_format,
+        )?;
+
+        let path_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("canvas_path_wgsl"),
+                source: ShaderSource::Wgsl(PATH_WGSL),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let path_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 8,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 3,
+            },
+        ];
+        let path_vbl = [VertexBufferLayout {
+            array_stride: PATH_STRIDE,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &path_attrs,
+        }];
+        let path_pipelines = build_blend_pipelines(
+            device,
+            "canvas_path_pipe",
+            &vp_pl,
+            &path_shader,
+            &path_vbl,
+            target_format,
+        )?;
+
+        let clip_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("canvas_clip_wgsl"),
+                source: ShaderSource::Wgsl(CLIP_MASK_WGSL),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let clip_targets = [ColorTargetState {
+            format: TextureFormat::R8Unorm,
+            blend: None,
+            write_mask: ColorWrites::ALL,
+        }];
+        let clip_pipeline = device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("canvas_clip_pipe"),
+                layout: Some(&vp_pl),
+                vertex: VertexState {
+                    module: &clip_shader,
+                    entry_point: "vs_main",
+                    buffers: &path_vbl,
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &clip_shader,
+                    entry_point: "fs_main",
+                    targets: &clip_targets,
+                }),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        let pattern_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("canvas_pat_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                    },
+                },
+            ],
+        });
+        let pattern_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("canvas_pat_pl"),
+            bind_group_layouts: &[&pattern_bgl, &clip_bgl],
+        });
+        let pattern_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("canvas_pat_wgsl"),
+                source: ShaderSource::Wgsl(PATTERN_WGSL),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let pat_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 8,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 3,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 4,
+            },
+        ];
+        let pat_vbl = [VertexBufferLayout {
+            array_stride: PATTERN_STRIDE,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &pat_attrs,
+        }];
+        let pattern_pipelines = build_blend_pipelines(
+            device,
+            "canvas_pat_pipe",
+            &pattern_pl,
+            &pattern_shader,
+            &pat_vbl,
+            target_format,
+        )?;
+        let pattern_sampler = device
+            .create_sampler(&SamplerDescriptor {
+                label: Some("canvas_pat_smp"),
+                address_mode_u: AddressMode::Repeat,
+                address_mode_v: AddressMode::Repeat,
+                address_mode_w: AddressMode::Repeat,
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                ..SamplerDescriptor::default()
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        let image_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("canvas_img_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
+            ],
+        });
+        let image_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("canvas_img_pl"),
+            bind_group_layouts: &[&image_bgl, &clip_bgl],
+        });
+        let image_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("canvas_img_wgsl"),
+                source: ShaderSource::Wgsl(IMAGE_WGSL),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let img_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 3,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 64,
+                shader_location: 4,
+            },
+        ];
+        let img_vbl = [VertexBufferLayout {
+            array_stride: IMAGE_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: &img_attrs,
+        }];
+        let image_pipelines = build_blend_pipelines(
+            device,
+            "canvas_img_pipe",
+            &image_pl,
+            &image_shader,
+            &img_vbl,
+            target_format,
+        )?;
+        let image_sampler = device
+            .create_sampler(&SamplerDescriptor {
+                label: Some("canvas_img_smp"),
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                ..SamplerDescriptor::default()
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        let sdf_cap = 256usize;
+        let sdf_buf = create_vertex_buf(device, "canvas_sdf_buf", (sdf_cap as u64) * SDF_STRIDE)?;
+        let path_cap = 4096usize;
+        let path_buf =
+            create_vertex_buf(device, "canvas_path_buf", (path_cap as u64) * PATH_STRIDE)?;
+        let pattern_cap = 1024usize;
+        let pattern_buf = create_vertex_buf(
+            device,
+            "canvas_pat_buf",
+            (pattern_cap as u64) * PATTERN_STRIDE,
+        )?;
+        let clip_vert_cap = 1024usize;
+        let clip_vert_buf = create_vertex_buf(
+            device,
+            "canvas_clip_vbuf",
+            (clip_vert_cap as u64) * PATH_STRIDE,
+        )?;
+        let image_cap = 64usize;
+        let image_buf =
+            create_vertex_buf(device, "canvas_img_buf", (image_cap as u64) * IMAGE_STRIDE)?;
+        let text = TextLayer::new(device, &vp_buf, &clip_bgl, target_format)?;
+
+        Ok(CanvasRenderer {
+            vp_buf,
+            vp_bg,
+            clip_bgl,
+            clip_sampler,
+            white_clip_tex,
+            _white_clip_view: white_clip_view,
+            white_clip_bg,
+            white_clip_init: false,
+            clip_pipeline,
+            clip_vert_buf,
+            clip_vert_cap,
+            clip_masks: Vec::new(),
+            sdf_pipelines,
+            sdf_buf,
+            sdf_cap,
+            path_pipelines,
+            path_buf,
+            path_cap,
+            pattern_bgl,
+            pattern_sampler,
+            pattern_pipelines,
+            pattern_buf,
+            pattern_cap,
+            image_bgl,
+            image_sampler,
+            image_pipelines,
+            image_buf,
+            image_cap,
+            images: HashMap::new(),
+            next_image_id: 1,
+            text,
+            ops: Vec::new(),
+        })
+    }
+
+    /// Uploads an [`image::Image`] as a GPU texture and returns its [`ImageId`] handle.
+    pub fn register_image(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        img: &image::Image,
+    ) -> CanvasResult<ImageId> {
+        let w = img.width();
+        let h = img.height();
+        if w == 0 || h == 0 {
+            return Err(CanvasError::InvalidParameter(
+                "cannot register an empty image".to_string(),
+            ));
+        }
+        let rgba = img.to_rgba8();
+        let tex = device
+            .create_texture(&TextureDescriptor {
+                label: Some("canvas_image"),
+                size: Extent3d::d2(w, h),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8UnormSrgb,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        queue
+            .write_texture(
+                TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                rgba.as_bytes(),
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                Extent3d::d2(w, h),
+            )
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let view = tex
+            .create_view(&TextureViewDescriptor::default())
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let bind_group = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("canvas_img_bg"),
+                layout: &self.image_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: &self.vp_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(&self.image_sampler),
+                    },
+                ],
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        let info_buf = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("canvas_img_info"),
+                size: 16,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let wf = w as f32;
+        let hf = h as f32;
+        let info_vals = [wf, hf, 1.0 / wf, 1.0 / hf];
+        let mut info_bytes = [0u8; 16];
+        for (i, &v) in info_vals.iter().enumerate() {
+            let b = v.to_le_bytes();
+            info_bytes[i * 4] = b[0];
+            info_bytes[i * 4 + 1] = b[1];
+            info_bytes[i * 4 + 2] = b[2];
+            info_bytes[i * 4 + 3] = b[3];
+        }
+        queue
+            .write_buffer(&info_buf, 0, &info_bytes)
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        let pattern_bg = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("canvas_pat_bg"),
+                layout: &self.pattern_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: &self.vp_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(&self.pattern_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Buffer {
+                            buffer: &info_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        let id = self.next_image_id;
+        self.next_image_id += 1;
+        self.images.insert(
+            id,
+            GpuImage {
+                _texture: tex,
+                _view: view,
+                _info_buf: info_buf,
+                bind_group,
+                pattern_bg,
+            },
+        );
+        Ok(ImageId(id))
+    }
+
+    /// Removes a previously registered GPU image texture.
+    pub fn unregister_image(&mut self, id: ImageId) {
+        self.images.remove(&id.0);
+    }
+
+    /// Loads the operating system's default sans-serif (plus optional CJK fallback) font
+    /// into this renderer's built-in font collection and returns its font index (`0`).
+    #[cfg(feature = "text")]
+    pub fn load_default_fonts(&mut self) -> CanvasResult<u32> {
+        let sys = SystemFonts::scan();
+        let sans = sys.load_default_sans().map_err(|e| {
+            CanvasError::InvalidParameter(format!("failed to load system font: {}", e))
+        })?;
+        let id = self.text.fonts.push(sans);
+        if let Ok(cjk) = sys.load_default_cjk() {
+            let _ = self.text.fonts.push(cjk);
+        }
+        Ok(id.0 as u32)
+    }
+
+    /// Loads a TrueType/OpenType font from raw bytes into this renderer's font collection
+    /// and returns its `font_id` (usable with [`Canvas::set_font_id`]).
+    #[cfg(feature = "text")]
+    pub fn load_font_bytes(&mut self, bytes: &[u8]) -> CanvasResult<u32> {
+        let f = Font::from_bytes(bytes.to_vec())
+            .map_err(|e| CanvasError::InvalidParameter(format!("invalid font: {}", e)))?;
+        let id = self.text.fonts.push(f);
+        Ok(id.0 as u32)
+    }
+
+    /// Returns a reference to the built-in [`font::FontCollection`].
+    #[cfg(feature = "text")]
+    pub fn fonts(&self) -> &FontCollection {
+        &self.text.fonts
+    }
+
+    /// Returns a mutable reference to the built-in [`font::FontCollection`].
+    #[cfg(feature = "text")]
+    pub fn fonts_mut(&mut self) -> &mut FontCollection {
+        &mut self.text.fonts
+    }
+
+    /// Measures the logical `(width, height)` bounding box of a single-line text string using
+    /// the renderer's built-in font collection (thin wrapper over [`font::TextLayout::compute`]).
+    ///
+    /// For multi-line wrapping, custom line heights, or caret/selection queries, compute a
+    /// [`font::TextLayout`] directly with [`CanvasRenderer::fonts`] and render it via
+    /// [`Canvas::draw_text_layout`].
+    #[cfg(feature = "text")]
+    pub fn measure_text(&self, text: &str, size: f32, font_id: u32) -> Vec2 {
+        self.text.measure_text(text, size, font_id)
+    }
+
+    /// Uploads all geometry, SDF quads, image sprites, and text glyphs recorded in `canvas`
+    /// to GPU buffers, ready for [`CanvasRenderer::render`].
+    pub fn prepare(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        canvas: &Canvas,
+        scale_factor: f32,
+    ) -> CanvasResult<()> {
+        let vw = canvas.width().max(1.0);
+        let vh = canvas.height().max(1.0);
+        let vp_vals = [vw, vh, 1.0 / vw, 1.0 / vh];
+        let mut vp_bytes = [0u8; 16];
+        for (i, &v) in vp_vals.iter().enumerate() {
+            let b = v.to_le_bytes();
+            vp_bytes[i * 4] = b[0];
+            vp_bytes[i * 4 + 1] = b[1];
+            vp_bytes[i * 4 + 2] = b[2];
+            vp_bytes[i * 4 + 3] = b[3];
+        }
+        queue
+            .write_buffer(&self.vp_buf, 0, &vp_bytes)
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+
+        if !self.white_clip_init {
+            queue
+                .write_texture(
+                    TexelCopyTextureInfo {
+                        texture: &self.white_clip_tex,
+                        mip_level: 0,
+                        origin: Origin3d::ZERO,
+                        aspect: TextureAspect::All,
+                    },
+                    &[255u8],
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(1),
+                        rows_per_image: Some(1),
+                    },
+                    Extent3d::d2(1, 1),
+                )
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+            self.white_clip_init = true;
+        }
+
+        if !canvas.clip_masks.is_empty() {
+            let sf = scale_factor.max(1.0);
+            let mw = ((vw * sf).round() as u32).max(1);
+            let mh = ((vh * sf).round() as u32).max(1);
+            if !canvas.clip_verts.is_empty() {
+                if canvas.clip_verts.len() > self.clip_vert_cap {
+                    self.clip_vert_cap = canvas.clip_verts.len().next_power_of_two();
+                    self.clip_vert_buf = create_vertex_buf(
+                        device,
+                        "canvas_clip_vbuf",
+                        (self.clip_vert_cap as u64) * PATH_STRIDE,
+                    )?;
+                }
+                let mut bytes =
+                    Vec::with_capacity(canvas.clip_verts.len() * (PATH_STRIDE as usize));
+                for v in canvas.clip_verts.iter() {
+                    v.write_bytes(&mut bytes);
+                }
+                queue
+                    .write_buffer(&self.clip_vert_buf, 0, &bytes)
+                    .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+            }
+            for i in 0..canvas.clip_masks.len() {
+                let needs_create = if i >= self.clip_masks.len() {
+                    true
+                } else {
+                    self.clip_masks[i].width != mw || self.clip_masks[i].height != mh
+                };
+                if needs_create {
+                    let target = create_clip_mask_target(
+                        device,
+                        &self.clip_bgl,
+                        &self.clip_sampler,
+                        mw,
+                        mh,
+                    )?;
+                    if i < self.clip_masks.len() {
+                        self.clip_masks[i] = target;
+                    } else {
+                        self.clip_masks.push(target);
+                    }
+                }
+            }
+            let mut enc = device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("canvas_clip_masks_enc"),
+            });
+            for (i, cmd) in canvas.clip_masks.iter().enumerate() {
+                let atts = [RenderPassColorAttachment {
+                    view: &self.clip_masks[i].view,
+                    resolve_target: None,
+                    load_op: LoadOp::Clear(gpu::Color::TRANSPARENT),
+                    store_op: StoreOp::Store,
+                }];
+                let mut rpass = enc.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("canvas_clip_mask_pass"),
+                    color_attachments: &atts,
+                    depth_stencil_attachment: None,
+                });
+                if cmd.vert_count > 0 {
+                    let parent_bg = if cmd.parent == 0 {
+                        &self.white_clip_bg
+                    } else {
+                        &self.clip_masks[(cmd.parent - 1) as usize].read_bg
+                    };
+                    rpass.set_pipeline(&self.clip_pipeline);
+                    rpass.set_bind_group(0, &self.vp_bg);
+                    rpass.set_bind_group(1, parent_bg);
+                    rpass.set_vertex_buffer(0, &self.clip_vert_buf, 0);
+                    rpass.draw(cmd.vert_count, 1, cmd.vert_start, 0);
+                }
+            }
+            queue
+                .submit(vec![enc.finish()])
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        }
+
+        if !canvas.pattern_verts.is_empty() {
+            if canvas.pattern_verts.len() > self.pattern_cap {
+                self.pattern_cap = canvas.pattern_verts.len().next_power_of_two();
+                self.pattern_buf = create_vertex_buf(
+                    device,
+                    "canvas_pat_buf",
+                    (self.pattern_cap as u64) * PATTERN_STRIDE,
+                )?;
+            }
+            let mut bytes =
+                Vec::with_capacity(canvas.pattern_verts.len() * (PATTERN_STRIDE as usize));
+            for v in canvas.pattern_verts.iter() {
+                v.write_bytes(&mut bytes);
+            }
+            queue
+                .write_buffer(&self.pattern_buf, 0, &bytes)
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        }
+
+        if !canvas.sdf_quads.is_empty() {
+            if canvas.sdf_quads.len() > self.sdf_cap {
+                self.sdf_cap = canvas.sdf_quads.len().next_power_of_two();
+                self.sdf_buf = create_vertex_buf(
+                    device,
+                    "canvas_sdf_buf",
+                    (self.sdf_cap as u64) * SDF_STRIDE,
+                )?;
+            }
+            let mut bytes = Vec::with_capacity(canvas.sdf_quads.len() * (SDF_STRIDE as usize));
+            for q in canvas.sdf_quads.iter() {
+                q.write_bytes(&mut bytes);
+            }
+            queue
+                .write_buffer(&self.sdf_buf, 0, &bytes)
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        }
+
+        if !canvas.path_verts.is_empty() {
+            if canvas.path_verts.len() > self.path_cap {
+                self.path_cap = canvas.path_verts.len().next_power_of_two();
+                self.path_buf = create_vertex_buf(
+                    device,
+                    "canvas_path_buf",
+                    (self.path_cap as u64) * PATH_STRIDE,
+                )?;
+            }
+            let mut bytes = Vec::with_capacity(canvas.path_verts.len() * (PATH_STRIDE as usize));
+            for v in canvas.path_verts.iter() {
+                v.write_bytes(&mut bytes);
+            }
+            queue
+                .write_buffer(&self.path_buf, 0, &bytes)
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        }
+
+        if !canvas.image_quads.is_empty() {
+            if canvas.image_quads.len() > self.image_cap {
+                self.image_cap = canvas.image_quads.len().next_power_of_two();
+                self.image_buf = create_vertex_buf(
+                    device,
+                    "canvas_img_buf",
+                    (self.image_cap as u64) * IMAGE_STRIDE,
+                )?;
+            }
+            let mut bytes = Vec::with_capacity(canvas.image_quads.len() * (IMAGE_STRIDE as usize));
+            for q in canvas.image_quads.iter() {
+                q.write_bytes(&mut bytes);
+            }
+            queue
+                .write_buffer(&self.image_buf, 0, &bytes)
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        }
+
+        self.ops.clear();
+        self.text.begin_prepare();
+
+        for batch in canvas.batches.iter() {
+            match *batch {
+                DrawBatch::Sdf {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    self.ops.push(RenderOp::Sdf {
+                        blend,
+                        clip_id,
+                        start,
+                        count,
+                    });
+                }
+                DrawBatch::Path {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    self.ops.push(RenderOp::Path {
+                        blend,
+                        clip_id,
+                        start,
+                        count,
+                    });
+                }
+                DrawBatch::Pattern {
+                    blend,
+                    clip_id,
+                    image,
+                    start,
+                    count,
+                } => {
+                    if !self.images.contains_key(&image.0) {
+                        return Err(CanvasError::InvalidImage(image.0));
+                    }
+                    self.ops.push(RenderOp::Pattern {
+                        blend,
+                        clip_id,
+                        image,
+                        start,
+                        count,
+                    });
+                }
+                DrawBatch::Image {
+                    blend,
+                    clip_id,
+                    image,
+                    start,
+                    count,
+                } => {
+                    if !self.images.contains_key(&image.0) {
+                        return Err(CanvasError::InvalidImage(image.0));
+                    }
+                    self.ops.push(RenderOp::Image {
+                        blend,
+                        clip_id,
+                        image,
+                        start,
+                        count,
+                    });
+                }
+                DrawBatch::Text {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    let end = (start + count) as usize;
+                    let (g_start, g_count) = self.text.append_batch(
+                        device,
+                        queue,
+                        &canvas.text_cmds[(start as usize)..end],
+                        scale_factor,
+                    )?;
+                    if g_count > 0 {
+                        self.ops.push(RenderOp::Text {
+                            blend,
+                            clip_id,
+                            start: g_start,
+                            count: g_count,
+                        });
+                    }
+                }
+                DrawBatch::TextLayout {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    let end = (start + count) as usize;
+                    let (g_start, g_count) = self.text.append_layout_batch(
+                        device,
+                        queue,
+                        &canvas.layouts,
+                        (start as usize, end),
+                        scale_factor,
+                    )?;
+                    if g_count > 0 {
+                        self.ops.push(RenderOp::Text {
+                            blend,
+                            clip_id,
+                            start: g_start,
+                            count: g_count,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.text.finish_prepare(device, queue, &self.vp_buf)?;
+        Ok(())
+    }
+
+    fn clip_bg(&self, clip_id: u32) -> &BindGroup {
+        if clip_id == 0 || (clip_id as usize) > self.clip_masks.len() {
+            &self.white_clip_bg
+        } else {
+            &self.clip_masks[(clip_id - 1) as usize].read_bg
+        }
+    }
+
+    /// Executes all prepared draw batches in exact painter's order inside an active
+    /// [`gpu::RenderPass`].
+    pub fn render(&self, pass: &mut RenderPass) {
+        for op in self.ops.iter() {
+            match *op {
+                RenderOp::Sdf {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    pass.set_pipeline(&self.sdf_pipelines[blend.index()]);
+                    pass.set_bind_group(0, &self.vp_bg);
+                    pass.set_bind_group(1, self.clip_bg(clip_id));
+                    pass.set_vertex_buffer(0, &self.sdf_buf, 0);
+                    pass.draw(6, count, 0, start);
+                }
+                RenderOp::Path {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    pass.set_pipeline(&self.path_pipelines[blend.index()]);
+                    pass.set_bind_group(0, &self.vp_bg);
+                    pass.set_bind_group(1, self.clip_bg(clip_id));
+                    pass.set_vertex_buffer(0, &self.path_buf, 0);
+                    pass.draw(count, 1, start, 0);
+                }
+                RenderOp::Pattern {
+                    blend,
+                    clip_id,
+                    image,
+                    start,
+                    count,
+                } => {
+                    if let Some(gpu_img) = self.images.get(&image.0) {
+                        pass.set_pipeline(&self.pattern_pipelines[blend.index()]);
+                        pass.set_bind_group(0, &gpu_img.pattern_bg);
+                        pass.set_bind_group(1, self.clip_bg(clip_id));
+                        pass.set_vertex_buffer(0, &self.pattern_buf, 0);
+                        pass.draw(count, 1, start, 0);
+                    }
+                }
+                RenderOp::Image {
+                    blend,
+                    clip_id,
+                    image,
+                    start,
+                    count,
+                } => {
+                    if let Some(gpu_img) = self.images.get(&image.0) {
+                        pass.set_pipeline(&self.image_pipelines[blend.index()]);
+                        pass.set_bind_group(0, &gpu_img.bind_group);
+                        pass.set_bind_group(1, self.clip_bg(clip_id));
+                        pass.set_vertex_buffer(0, &self.image_buf, 0);
+                        pass.draw(6, count, 0, start);
+                    }
+                }
+                RenderOp::Text {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    self.text
+                        .render(pass, blend, self.clip_bg(clip_id), start, count);
+                }
+            }
+        }
+    }
+}
+
+fn create_clip_mask_target(
+    device: &Device,
+    clip_bgl: &BindGroupLayout,
+    clip_sampler: &Sampler,
+    width: u32,
+    height: u32,
+) -> CanvasResult<ClipMaskTarget> {
+    let texture = device
+        .create_texture(&TextureDescriptor {
+            label: Some("canvas_clip_mask"),
+            size: Extent3d::d2(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        })
+        .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+    let view = texture
+        .create_view(&TextureViewDescriptor::default())
+        .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+    let read_bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("canvas_clip_mask_bg"),
+            layout: clip_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(clip_sampler),
+                },
+            ],
+        })
+        .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+    Ok(ClipMaskTarget {
+        _texture: texture,
+        view,
+        read_bg,
+        width,
+        height,
+    })
+}
+
+fn premultiplied_blend_states() -> [BlendState; 4] {
+    // SourceOver: S + D * (1 - Sa)
+    let source_over = BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+    };
+    // Additive (lighter): S + D
+    let additive = BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        },
+    };
+    // Multiply: D * S + D * (1 - Sa) = D * (1 - Sa + S)
+    let multiply = BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::Dst,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+    };
+    // Screen: S + D * (1 - S)
+    let screen = BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrc,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+    };
+    [source_over, additive, multiply, screen]
+}
+
+fn build_blend_pipelines(
+    device: &Device,
+    label: &str,
+    layout: &PipelineLayout,
+    shader: &ShaderModule,
+    buffers: &[VertexBufferLayout<'_>],
+    target_format: TextureFormat,
+) -> CanvasResult<Vec<RenderPipeline>> {
+    let states = premultiplied_blend_states();
+    let mut pipes = Vec::with_capacity(states.len());
+    for blend in states.iter() {
+        let targets = [ColorTargetState {
+            format: target_format,
+            blend: Some(*blend),
+            write_mask: ColorWrites::ALL,
+        }];
+        let p = device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: VertexState {
+                    module: shader,
+                    entry_point: "vs_main",
+                    buffers,
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: shader,
+                    entry_point: "fs_main",
+                    targets: &targets,
+                }),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        pipes.push(p);
+    }
+    Ok(pipes)
+}
+
+fn create_vertex_buf(device: &Device, label: &str, size: u64) -> CanvasResult<Buffer> {
+    device
+        .create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size: size.max(64),
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .map_err(|e| CanvasError::Gpu(format!("{}", e)))
+}
+
+#[cfg(feature = "text")]
+fn build_text_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    vp_buf: &Buffer,
+    atlas: &GlyphAtlas,
+) -> CanvasResult<BindGroup> {
+    device
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("canvas_text_bg"),
+            layout: bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: vp_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(atlas.texture_view()),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(atlas.sampler()),
+                },
+            ],
+        })
+        .map_err(|e| CanvasError::Gpu(format!("{}", e)))
+}
