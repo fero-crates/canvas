@@ -368,7 +368,14 @@ fn test_charts_and_edge_cases() {
 
 #[cfg(feature = "gpu")]
 #[test]
-fn test_gpu_offscreen_render_and_readback() {
+fn test_gpu_rendering_suite() {
+    run_gpu_offscreen_render_and_readback();
+    run_gpu_clip_path_pattern_conic_and_shadow();
+    run_gpu_measure_text_and_draw_text_layout();
+}
+
+#[cfg(feature = "gpu")]
+fn run_gpu_offscreen_render_and_readback() {
     use gpu::{
         Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
         Extent3d, Instance, LoadOp, Origin3d, PowerPreference, RenderPassColorAttachment,
@@ -580,8 +587,7 @@ fn test_gpu_offscreen_render_and_readback() {
 }
 
 #[cfg(feature = "gpu")]
-#[test]
-fn test_gpu_clip_path_pattern_conic_and_shadow() {
+fn run_gpu_clip_path_pattern_conic_and_shadow() {
     use gpu::{
         Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
         Extent3d, Instance, LoadOp, Origin3d, PowerPreference, RenderPassColorAttachment,
@@ -819,9 +825,11 @@ fn test_gpu_clip_path_pattern_conic_and_shadow() {
     renderer.unregister_image(tile_id);
 }
 
+#[cfg(all(feature = "gpu", not(feature = "text")))]
+fn run_gpu_measure_text_and_draw_text_layout() {}
+
 #[cfg(feature = "text")]
-#[test]
-fn test_measure_text_and_draw_text_layout() {
+fn run_gpu_measure_text_and_draw_text_layout() {
     use font::{FontId, LayoutOptions, TextLayout, TextStyle};
     use gpu::{
         Backends, DeviceDescriptor, Instance, PowerPreference, RequestAdapterOptions, TextureFormat,
