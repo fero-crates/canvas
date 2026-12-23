@@ -5,6 +5,8 @@
 //! TrueType/OpenType text on the CPU.
 
 use std::collections::HashMap;
+#[cfg(feature = "font")]
+use std::path::Path;
 
 #[cfg(feature = "font")]
 use font::{
@@ -518,6 +520,26 @@ impl SoftwareRenderer {
     pub fn load_font_bytes(&mut self, bytes: &[u8]) -> CanvasResult<u32> {
         let f = Font::from_bytes(bytes.to_vec())
             .map_err(|e| CanvasError::InvalidParameter(format!("invalid font: {}", e)))?;
+        let id = self.text.fonts.push(f);
+        Ok(id.0 as u32)
+    }
+
+    /// Loads a TrueType/OpenType/TTC font file from disk and returns its `font_id`.
+    #[cfg(feature = "font")]
+    pub fn load_font_file<P: AsRef<Path>>(&mut self, path: P) -> CanvasResult<u32> {
+        self.load_font_file_index(path, 0)
+    }
+
+    /// Loads face `index` from a TrueType/OpenType/TTC font file on disk and returns its
+    /// `font_id`.
+    #[cfg(feature = "font")]
+    pub fn load_font_file_index<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        index: u32,
+    ) -> CanvasResult<u32> {
+        let f = Font::from_file_index(path, index)
+            .map_err(|e| CanvasError::InvalidParameter(format!("failed to load font: {}", e)))?;
         let id = self.text.fonts.push(f);
         Ok(id.0 as u32)
     }
