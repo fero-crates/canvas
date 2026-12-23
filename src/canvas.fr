@@ -1,7 +1,7 @@
 //! Immediate-mode 2D vector drawing context modeled after HTML5 Canvas 2D,
 //! with strongly-typed Fero styling and painter's-order GPU batching.
 
-use math::Vec2;
+use math::{Vec2, slice_as_bytes};
 
 use crate::{
     paint::{
@@ -34,20 +34,13 @@ pub(crate) struct SdfQuad {
 
 impl SdfQuad {
     pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
-        let fields = [
-            self.rect,
-            self.params,
-            self.color0,
-            self.color1,
-            self.grad_a,
-            self.grad_b,
-            self.clip,
-        ];
-        for arr in fields.iter() {
-            for &v in arr.iter() {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
+        out.extend_from_slice(slice_as_bytes(&self.rect));
+        out.extend_from_slice(slice_as_bytes(&self.params));
+        out.extend_from_slice(slice_as_bytes(&self.color0));
+        out.extend_from_slice(slice_as_bytes(&self.color1));
+        out.extend_from_slice(slice_as_bytes(&self.grad_a));
+        out.extend_from_slice(slice_as_bytes(&self.grad_b));
+        out.extend_from_slice(slice_as_bytes(&self.clip));
     }
 }
 
@@ -63,30 +56,12 @@ pub(crate) struct ImageQuad {
 
 impl ImageQuad {
     pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
-        for v in [
-            self.rect[0],
-            self.rect[1],
-            self.rect[2],
-            self.rect[3],
-            self.uv_rect[0],
-            self.uv_rect[1],
-            self.uv_rect[2],
-            self.uv_rect[3],
-            self.tint[0],
-            self.tint[1],
-            self.tint[2],
-            self.tint[3],
-            self.clip[0],
-            self.clip[1],
-            self.clip[2],
-            self.clip[3],
-            self.corner_radius,
-            0.0,
-            0.0,
-            0.0,
-        ] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
+        let extra = [self.corner_radius, 0.0, 0.0, 0.0];
+        out.extend_from_slice(slice_as_bytes(&self.rect));
+        out.extend_from_slice(slice_as_bytes(&self.uv_rect));
+        out.extend_from_slice(slice_as_bytes(&self.tint));
+        out.extend_from_slice(slice_as_bytes(&self.clip));
+        out.extend_from_slice(slice_as_bytes(&extra));
     }
 }
 
@@ -155,26 +130,11 @@ pub(crate) struct PatternVertex {
 
 impl PatternVertex {
     pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
-        for v in [
-            self.pos[0],
-            self.pos[1],
-            self.edge[0],
-            self.edge[1],
-            self.pat_a[0],
-            self.pat_a[1],
-            self.pat_a[2],
-            self.pat_a[3],
-            self.pat_b[0],
-            self.pat_b[1],
-            self.pat_b[2],
-            self.pat_b[3],
-            self.clip[0],
-            self.clip[1],
-            self.clip[2],
-            self.clip[3],
-        ] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
+        out.extend_from_slice(slice_as_bytes(&self.pos));
+        out.extend_from_slice(slice_as_bytes(&self.edge));
+        out.extend_from_slice(slice_as_bytes(&self.pat_a));
+        out.extend_from_slice(slice_as_bytes(&self.pat_b));
+        out.extend_from_slice(slice_as_bytes(&self.clip));
     }
 }
 

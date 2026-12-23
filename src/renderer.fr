@@ -20,7 +20,7 @@ use gpu::{
     VertexState, VertexStepMode,
 };
 #[cfg(feature = "text")]
-use math::Vec2;
+use math::{Vec2, slice_as_bytes};
 #[cfg(feature = "text")]
 use text::atlas::{GlyphAtlas, GlyphCacheKey};
 
@@ -755,7 +755,7 @@ impl TextLayer {
             let qx = pen_x + (cached.xmin as f32) * inv_sf;
             let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * inv_sf;
 
-            for v in [
+            let quad = [
                 qx,
                 qy,
                 qw,
@@ -772,9 +772,8 @@ impl TextLayer {
                 clip[1],
                 clip[2],
                 clip[3],
-            ] {
-                self.staging.extend_from_slice(&v.to_le_bytes());
-            }
+            ];
+            self.staging.extend_from_slice(slice_as_bytes(&quad));
             self.total_glyphs += 1;
         }
         Ok(())
@@ -1583,16 +1582,8 @@ impl CanvasRenderer {
         let wf = w as f32;
         let hf = h as f32;
         let info_vals = [wf, hf, 1.0 / wf, 1.0 / hf];
-        let mut info_bytes = [0u8; 16];
-        for (i, &v) in info_vals.iter().enumerate() {
-            let b = v.to_le_bytes();
-            info_bytes[i * 4] = b[0];
-            info_bytes[i * 4 + 1] = b[1];
-            info_bytes[i * 4 + 2] = b[2];
-            info_bytes[i * 4 + 3] = b[3];
-        }
         queue
-            .write_buffer(&info_buf, 0, &info_bytes)
+            .write_buffer(&info_buf, 0, slice_as_bytes(&info_vals))
             .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
 
         let pattern_bg = device
@@ -1708,16 +1699,8 @@ impl CanvasRenderer {
         let vw = canvas.width().max(1.0);
         let vh = canvas.height().max(1.0);
         let vp_vals = [vw, vh, 1.0 / vw, 1.0 / vh];
-        let mut vp_bytes = [0u8; 16];
-        for (i, &v) in vp_vals.iter().enumerate() {
-            let b = v.to_le_bytes();
-            vp_bytes[i * 4] = b[0];
-            vp_bytes[i * 4 + 1] = b[1];
-            vp_bytes[i * 4 + 2] = b[2];
-            vp_bytes[i * 4 + 3] = b[3];
-        }
         queue
-            .write_buffer(&self.vp_buf, 0, &vp_bytes)
+            .write_buffer(&self.vp_buf, 0, slice_as_bytes(&vp_vals))
             .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
 
         if !self.white_clip_init {
