@@ -65,14 +65,16 @@ jobs:
           fero test --no-default-features -F software,font --check -D warnings
           fero test --all-features --check -D warnings
 
-      - name: Check examples
-        run: fero check --examples -D warnings
+      - name: Check all targets
+        run: |
+          fero check --all-targets -D warnings
+          fero check --all-targets --all-features -D warnings
 
       - name: Check benchmarks
         run: fero bench --no-run --all-features --check -D warnings
 
-      - name: Check doc coverage
-        run: fero doc --no-deps --show-coverage --show-missing
+      - name: Check docs
+        run: fero doc --no-deps --all-features -D warnings --show-coverage --show-missing
 
       - name: Check cross-platform targets and feature combinations
         if: runner.os == 'Linux'

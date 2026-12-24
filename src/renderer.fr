@@ -1,4 +1,4 @@
-//! Cross-platform GPU renderer for [`crate::Canvas`] built on [`gpu`] (Metal, DX12, Vulkan, WebGPU)
+//! Cross-platform GPU renderer for [`crate::Canvas`] built on `gpu` (Metal, DX12, Vulkan, WebGPU)
 //! with analytic SDF quads, anti-aliased tessellated paths, rounded image sprites, and HiDPI text.
 
 use std::collections::HashMap;
@@ -1502,7 +1502,7 @@ impl CanvasRenderer {
         })
     }
 
-    /// Uploads an [`image::Image`] as a GPU texture and returns its [`ImageId`] handle.
+    /// Uploads an `image::Image` as a GPU texture and returns its [`ImageId`] handle.
     pub fn register_image(
         &mut self,
         device: &Device,
@@ -1687,23 +1687,23 @@ impl CanvasRenderer {
         Ok(id.0 as u32)
     }
 
-    /// Returns a reference to the built-in [`font::FontCollection`].
+    /// Returns a reference to the built-in `font::FontCollection`.
     #[cfg(feature = "text")]
     pub fn fonts(&self) -> &FontCollection {
         &self.text.fonts
     }
 
-    /// Returns a mutable reference to the built-in [`font::FontCollection`].
+    /// Returns a mutable reference to the built-in `font::FontCollection`.
     #[cfg(feature = "text")]
     pub fn fonts_mut(&mut self) -> &mut FontCollection {
         &mut self.text.fonts
     }
 
     /// Measures the logical `(width, height)` bounding box of a single-line text string using
-    /// the renderer's built-in font collection (thin wrapper over [`font::TextLayout::compute`]).
+    /// the renderer's built-in font collection (thin wrapper over `font::TextLayout::compute`).
     ///
     /// For multi-line wrapping, custom line heights, or caret/selection queries, compute a
-    /// [`font::TextLayout`] directly with [`CanvasRenderer::fonts`] and render it via
+    /// `font::TextLayout` directly with [`CanvasRenderer::fonts`] and render it via
     /// [`Canvas::draw_text_layout`].
     #[cfg(feature = "text")]
     pub fn measure_text(&self, text: &str, size: f32, font_id: u32) -> Vec2 {
@@ -2024,7 +2024,7 @@ impl CanvasRenderer {
     }
 
     /// Executes all prepared draw batches in exact painter's order inside an active
-    /// [`gpu::RenderPass`].
+    /// `gpu::RenderPass`.
     pub fn render(&self, pass: &mut RenderPass) {
         for op in self.ops.iter() {
             match *op {

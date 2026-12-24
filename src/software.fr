@@ -1,4 +1,4 @@
-//! Pure-CPU software rasterizer for [`crate::Canvas`] outputting an [`image::Image`]
+//! Pure-CPU software rasterizer for [`crate::Canvas`] outputting an `image::Image`
 //! without requiring any GPU device or graphics driver.
 //!
 //! Enabled via the `software` feature. Enable `font` alongside `software` to also rasterize
@@ -11,7 +11,7 @@ use std::path::Path;
 #[cfg(feature = "font")]
 use font::{
     Font, FontCollection, FontId, LayoutOptions, RasterizedGlyph, SystemFonts, TextLayout,
-    TextStyle, rasterize_glyph,
+    TextStyle,
 };
 use image::{ColorType, Image};
 #[cfg(feature = "font")]
@@ -248,7 +248,7 @@ impl SoftTextLayer {
             let key = (g.font_id.0, g.glyph_id.0, size_q, g.subpixel_bin);
             if !cache.contains_key(&key) {
                 let sub_x = (g.subpixel_bin as f32) * 0.25;
-                let rg = rasterize_glyph(fnt, g.glyph_id, px_size, sub_x);
+                let rg = fnt.rasterize_glyph(g.glyph_id, px_size, sub_x);
                 cache.insert(key, rg);
             }
             let Some(rg) = cache.get(&key) else {
@@ -436,7 +436,7 @@ fn dispatch_layout_cmds(
 // SoftwareRenderer
 // ---------------------------------------------------------------------------
 
-/// Pure-CPU software renderer that rasterizes any [`Canvas`] directly into an [`image::Image`]
+/// Pure-CPU software renderer that rasterizes any [`Canvas`] directly into an `image::Image`
 /// without requiring a GPU device or graphics driver.
 ///
 /// Supports analytic SDF rounded rects/circles/shadows, linear/radial/conic gradients,
@@ -481,7 +481,7 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Registers an [`image::Image`] for sprite or [`crate::Paint::Pattern`] rendering and
+    /// Registers an `image::Image` for sprite or [`crate::Paint::Pattern`] rendering and
     /// returns its [`ImageId`] handle.
     pub fn register_image(&mut self, img: &Image) -> CanvasResult<ImageId> {
         if img.width() == 0 || img.height() == 0 {
@@ -544,13 +544,13 @@ impl SoftwareRenderer {
         Ok(id.0 as u32)
     }
 
-    /// Returns a reference to the built-in [`font::FontCollection`].
+    /// Returns a reference to the built-in `font::FontCollection`.
     #[cfg(feature = "font")]
     pub fn fonts(&self) -> &FontCollection {
         &self.text.fonts
     }
 
-    /// Returns a mutable reference to the built-in [`font::FontCollection`].
+    /// Returns a mutable reference to the built-in `font::FontCollection`.
     #[cfg(feature = "font")]
     pub fn fonts_mut(&mut self) -> &mut FontCollection {
         &mut self.text.fonts
@@ -563,13 +563,13 @@ impl SoftwareRenderer {
     }
 
     /// Rasterizes `canvas` onto a transparent background at `scale_factor` into an RGBA8
-    /// [`image::Image`].
+    /// `image::Image`.
     pub fn render(&self, canvas: &Canvas, scale_factor: f32) -> CanvasResult<Image> {
         self.render_with_clear(canvas, scale_factor, Color::TRANSPARENT)
     }
 
     /// Rasterizes `canvas` onto a solid `clear` background at `scale_factor` into an RGBA8
-    /// [`image::Image`].
+    /// `image::Image`.
     pub fn render_with_clear(
         &self,
         canvas: &Canvas,

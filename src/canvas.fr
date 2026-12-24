@@ -79,7 +79,7 @@ pub(crate) struct TextCmd {
     pub(crate) clip: Rect,
 }
 
-/// Recorded pre-computed [`font::TextLayout`] draw command (zero re-layout on prepare).
+/// Recorded pre-computed `font::TextLayout` draw command (zero re-layout on prepare).
 #[cfg(feature = "font")]
 #[derive(Clone, Debug)]
 pub(crate) struct TextLayoutCmd {
@@ -984,7 +984,7 @@ impl Canvas {
         }
     }
 
-    /// Draws a pre-computed [`font::TextLayout`] (e.g. wrapped multi-line paragraphs or UI text
+    /// Draws a pre-computed `font::TextLayout` (e.g. wrapped multi-line paragraphs or UI text
     /// laid out directly via `font` / `text`) at `(x, y)` without re-running text layout.
     #[cfg(feature = "font")]
     pub fn draw_text_layout(&mut self, layout: &font::TextLayout, x: f32, y: f32, color: Color) {

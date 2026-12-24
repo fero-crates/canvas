@@ -1,6 +1,6 @@
 //! Cross-platform, GPU-accelerated 2D vector graphics, charts, and HUD drawing library
-//! inspired by HTML5 Canvas 2D — built natively on [`gpu`], [`math`], [`image`], [`font`], and
-//! [`text`].
+//! inspired by HTML5 Canvas 2D — built natively on `gpu`, `math`, `image`, `font`, and
+//! `text`.
 //!
 //! # Quick Start
 //! ```fero,no_run
@@ -45,7 +45,7 @@
 //! - `text` (default): Enables HiDPI TrueType/OpenType GPU text rendering via `font` +
 //!   `text::GlyphAtlas` (implies `font` and `gpu`).
 //! - `software`: Enables the pure-CPU [`SoftwareRenderer`] rasterizing any [`Canvas`] directly into
-//!   an [`image::Image`] with zero GPU requirement.
+//!   an `image::Image` with zero GPU requirement.
 //! - `font`: Enables CPU TrueType font loading, [`Canvas::draw_text_layout`], and text rendering
 //!   for [`SoftwareRenderer`] without requiring `gpu`.
 

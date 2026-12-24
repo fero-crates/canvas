@@ -119,7 +119,7 @@ impl Color {
         Color::rgb_u8(r, g, b)
     }
 
-    /// Converts an [`image::Color`] into a normalized [`Color`].
+    /// Converts an `image::Color` into a normalized [`Color`].
     #[inline]
     pub fn from_image_color(c: image::Color) -> Color {
         Color::rgba(c.r, c.g, c.b, c.a)
@@ -160,7 +160,7 @@ impl Color {
         [self.r, self.g, self.b, self.a]
     }
 
-    /// Converts this color into a [`math::Vec4`].
+    /// Converts this color into a `math::Vec4`.
     #[inline]
     pub fn to_vec4(self) -> Vec4 {
         Vec4::new(self.r, self.g, self.b, self.a)
