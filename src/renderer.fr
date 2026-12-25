@@ -22,7 +22,8 @@ use gpu::{
     VertexState, VertexStepMode,
 };
 #[cfg(feature = "text")]
-use math::{Vec2, slice_as_bytes};
+use math::Vec2;
+use math::slice_as_bytes;
 #[cfg(feature = "text")]
 use text::atlas::{GlyphAtlas, GlyphCacheKey};
 
