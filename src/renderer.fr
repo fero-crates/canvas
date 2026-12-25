@@ -40,7 +40,7 @@ const PATH_STRIDE: u64 = 48; // pos(2) + edge(2) + color(4) + clip(4)
 const PATTERN_STRIDE: u64 = 64; // pos(2) + edge(2) + pat_a(4) + pat_b(4) + clip(4)
 const IMAGE_STRIDE: u64 = 80; // 5 * vec4<f32>
 #[cfg(feature = "text")]
-const TEXT_STRIDE: u64 = 64; // 4 * vec4<f32>
+const TEXT_STRIDE: u64 = 80; // 5 * vec4<f32>
 
 // ---------------------------------------------------------------------------
 // Pure WGSL Shaders (100% compatible with Metal MSL, Vulkan SPIR-V, DX12 HLSL)
@@ -617,6 +617,7 @@ fn vs_main(
     @location(1) uv_rect: vec4<f32>,
     @location(2) color: vec4<f32>,
     @location(3) clip: vec4<f32>,
+    @location(4) extra: vec4<f32>,
 ) -> VsOut {
     var c = vec2<f32>(0.0, 0.0);
     if vid == 1u || vid == 3u || vid == 4u {
@@ -625,7 +626,7 @@ fn vs_main(
     if vid == 2u || vid == 4u || vid == 5u {
         c.y = 1.0;
     }
-    let wx = rect.x + c.x * rect.z;
+    let wx = rect.x + c.x * rect.z + (1.0 - c.y) * rect.w * extra.x;
     let wy = rect.y + c.y * rect.w;
     let ndc_x = wx * vp.size_inv.z * 2.0 - 1.0;
     let ndc_y = 1.0 - wy * vp.size_inv.w * 2.0;
@@ -750,6 +751,11 @@ impl TextLayer {
                 format: VertexFormat::Float32x4,
                 offset: 48,
                 shader_location: 3,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 64,
+                shader_location: 4,
             },
         ];
         let vbl = [VertexBufferLayout {
@@ -985,6 +991,10 @@ impl TextLayer {
                         clip[1],
                         clip[2],
                         clip[3],
+                        cmd.skew,
+                        0.0,
+                        0.0,
+                        0.0,
                     ];
                     self.staging.extend_from_slice(slice_as_bytes(&quad));
                     self.total_glyphs += 1;
@@ -1011,12 +1021,12 @@ impl TextLayer {
         device: &Device,
         queue: &Queue,
         layout: &TextLayout,
-        origin_color_clip: (f32, f32, [f32; 4], [f32; 4]),
+        origin_color_clip: (f32, f32, [f32; 4], [f32; 4], f32),
         scale_factor: f32,
     ) -> CanvasResult<()> {
         let sf = scale_factor.max(0.5);
         let inv_sf = 1.0 / sf;
-        let (ox, oy, color, clip) = origin_color_clip;
+        let (ox, oy, color, clip, skew) = origin_color_clip;
         for g in layout.glyphs().iter() {
             let Some(cached) = self.lookup_layout_glyph(device, queue, g, sf)? else {
                 continue;
@@ -1048,6 +1058,10 @@ impl TextLayer {
                 clip[1],
                 clip[2],
                 clip[3],
+                skew,
+                0.0,
+                0.0,
+                0.0,
             ];
             self.staging.extend_from_slice(slice_as_bytes(&quad));
             self.total_glyphs += 1;
@@ -1094,7 +1108,7 @@ impl TextLayer {
                 device,
                 queue,
                 &layout,
-                (ox, oy, cmd.color.to_array(), clip),
+                (ox, oy, cmd.color.to_array(), clip, cmd.skew),
                 scale_factor,
             )?;
         }
@@ -1119,7 +1133,7 @@ impl TextLayer {
                 device,
                 queue,
                 &cmd.layout,
-                (cmd.x, cmd.y, cmd.color.to_array(), clip),
+                (cmd.x, cmd.y, cmd.color.to_array(), clip, 0.0),
                 scale_factor,
             )?;
         }

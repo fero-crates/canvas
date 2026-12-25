@@ -77,6 +77,7 @@ pub(crate) struct TextCmd {
     pub(crate) align: TextAlign,
     pub(crate) baseline: TextBaseline,
     pub(crate) clip: Rect,
+    pub(crate) skew: f32,
 }
 
 /// Recorded pre-computed `font::TextLayout` draw command (zero re-layout on prepare).
@@ -207,6 +208,7 @@ struct CanvasState {
     text_baseline: TextBaseline,
     font_size: f32,
     font_id: u32,
+    text_skew: f32,
 }
 
 /// Immediate-mode 2D drawing canvas recording vector paths, SDF shapes, gradients,
@@ -513,6 +515,17 @@ impl Canvas {
     /// Sets the font index inside the `font::FontCollection` used when rendering text.
     pub fn set_font_id(&mut self, font_id: u32) {
         self.state.font_id = font_id;
+    }
+
+    /// Enables or disables synthetic italic (oblique) slanting for subsequent text draws.
+    pub fn set_text_italic(&mut self, italic: bool) {
+        self.state.text_skew = if italic { 0.22 } else { 0.0 };
+    }
+
+    /// Sets the horizontal oblique slant factor for subsequent text draws (`0.0` = upright,
+    /// `0.22` ≈ standard italic slant).
+    pub fn set_text_skew(&mut self, skew: f32) {
+        self.state.text_skew = skew;
     }
 
     // -----------------------------------------------------------------------
@@ -965,6 +978,7 @@ impl Canvas {
             align: self.state.text_align,
             baseline: self.state.text_baseline,
             clip: self.state.clip,
+            skew: self.state.text_skew,
         });
         let blend = self.state.blend_mode;
         let clip_id = self.state.clip_id;
@@ -1421,5 +1435,6 @@ fn default_state(w: f32, h: f32) -> CanvasState {
         text_baseline: TextBaseline::Top,
         font_size: 16.0,
         font_id: 0,
+        text_skew: 0.0,
     }
 }
