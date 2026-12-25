@@ -60,6 +60,8 @@ mod renderer;
 #[cfg(feature = "software")]
 mod software;
 mod tess;
+#[cfg(all(target_arch = "wasm32", feature = "font"))]
+mod web_font;
 
 /// Ready-to-use game and telemetry charts (line/area, bar, donut/pie, and RPG radar charts).
 pub mod chart;

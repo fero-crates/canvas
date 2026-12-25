@@ -1,0 +1,234 @@
+//! Zero-download browser system font measurement and glyph rasterization on `js-wasm32`.
+//!
+//! Uses a tiny offscreen HTML5 2D `<canvas>` to measure and rasterize Latin, CJK (Chinese,
+//! Japanese, Korean), and symbol glyphs on demand from the browser's CSS & OS system fonts,
+//! uploading each 8-bit alpha mask once into `text::GlyphAtlas` (or `SoftwareRenderer` cache).
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    js::{Type, Value, copy_bytes_to_fero, global},
+};
+
+use font::{FontId, GlyphId, GlyphMetrics, RasterizedGlyph};
+
+const CSS_FONT_STACK: &str = "'Space Grotesk', 'Inter', 'Noto Sans SC', -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif";
+
+struct WebFontInner {
+    canvas: Value,
+    ctx: Value,
+    adv_cache: HashMap<(char, u32), f32>,
+    rgba_scratch: Vec<u8>,
+}
+
+/// Browser Canvas2D glyph measurer and rasterizer (0 KB bundled font footprint).
+pub(crate) struct WebFontRasterizer {
+    inner: RefCell<Option<WebFontInner>>,
+}
+
+impl WebFontRasterizer {
+    pub(crate) fn new() -> WebFontRasterizer {
+        WebFontRasterizer {
+            inner: RefCell::new(None),
+        }
+    }
+
+    fn ensure_init(slot: &mut Option<WebFontInner>) -> Option<&mut WebFontInner> {
+        if slot.is_none() {
+            let doc = global().get("document");
+            if doc.type_of() != Type::Object {
+                return None;
+            }
+            let canvas = doc.call("createElement", &[Value::from("canvas")]);
+            canvas.set("width", 128.0);
+            canvas.set("height", 128.0);
+            let opts = global().get("Object").new(&[]);
+            opts.set("willReadFrequently", true);
+            let ctx = canvas.call("getContext", &[Value::from("2d"), opts]);
+            if ctx.type_of() != Type::Object {
+                return None;
+            }
+            *slot = Some(WebFontInner {
+                canvas,
+                ctx,
+                adv_cache: HashMap::new(),
+                rgba_scratch: Vec::new(),
+            });
+        }
+        slot.as_mut()
+    }
+
+    /// Synthesizes a collision-free `(FontId, GlyphId)` pair for any Unicode scalar value `ch`.
+    #[inline]
+    pub(crate) fn synth_ids(ch: char) -> (FontId, GlyphId) {
+        let cp = ch as u32;
+        (
+            FontId(0x10000 | ((cp >> 16) as usize)),
+            GlyphId((cp & 0xFFFF) as u16),
+        )
+    }
+
+    /// Measures the logical advance width of `ch` at `size` logical pixels (cached).
+    pub(crate) fn measure_char(&self, ch: char, size: f32) -> f32 {
+        let sz = size.max(4.0);
+        let q = (sz * 4.0).round() as u32;
+        let mut guard = self.inner.borrow_mut();
+        let Some(st) = Self::ensure_init(&mut guard) else {
+            return if ch.is_ascii() { sz * 0.56 } else { sz };
+        };
+        if let Some(&adv) = st.adv_cache.get(&(ch, q)) {
+            return adv;
+        }
+        let css = format!("500 {:.2}px {}", sz, CSS_FONT_STACK);
+        st.ctx.set("font", css.as_str());
+        let mut buf = String::new();
+        buf.push(ch);
+        let m = st.ctx.call("measureText", &[Value::from(buf.as_str())]);
+        let adv = m.get("width").float() as f32;
+        let final_adv = if adv > 0.0 {
+            adv
+        } else if ch.is_ascii() {
+            sz * 0.55
+        } else {
+            sz
+        };
+        st.adv_cache.insert((ch, q), final_adv);
+        final_adv
+    }
+
+    /// Measures the total logical width of a single-line string `text` at `size` logical pixels.
+    pub(crate) fn measure_text(&self, text: &str, size: f32) -> f32 {
+        let mut total = 0.0f32;
+        for ch in text.chars() {
+            total += self.measure_char(ch, size);
+        }
+        total
+    }
+
+    /// Rasterizes `ch` at physical pixel height `px_size` into a tight-cropped 8-bit alpha mask.
+    pub(crate) fn rasterize_char(&self, ch: char, px_size: f32) -> RasterizedGlyph {
+        let empty = RasterizedGlyph {
+            metrics: GlyphMetrics::default(),
+            bitmap: Vec::new(),
+        };
+        if ch.is_whitespace() || ch.is_control() {
+            return empty;
+        }
+        let sz = px_size.max(4.0);
+        let mut guard = self.inner.borrow_mut();
+        let Some(st) = Self::ensure_init(&mut guard) else {
+            return empty;
+        };
+
+        let box_w = ((sz * 1.9).ceil() as u32).clamp(16, 128);
+        let box_h = ((sz * 1.8).ceil() as u32).clamp(16, 128);
+        let cur_w = st.canvas.get("width").int().max(0) as u32;
+        let cur_h = st.canvas.get("height").int().max(0) as u32;
+        if cur_w < box_w {
+            st.canvas.set("width", box_w as f64);
+        }
+        if cur_h < box_h {
+            st.canvas.set("height", box_h as f64);
+        }
+
+        let _ = st.ctx.call(
+            "clearRect",
+            &[
+                Value::from(0.0),
+                Value::from(0.0),
+                Value::from(box_w as f64),
+                Value::from(box_h as f64),
+            ],
+        );
+        let css = format!("500 {:.2}px {}", sz, CSS_FONT_STACK);
+        st.ctx.set("font", css.as_str());
+        st.ctx.set("fillStyle", "#ffffff");
+        st.ctx.set("textAlign", "left");
+        st.ctx.set("textBaseline", "alphabetic");
+
+        let pad_x = ((sz * 0.25).ceil() as i32).max(4);
+        let base_y = ((sz * 1.15).ceil() as i32).min((box_h as i32) - 4).max(4);
+
+        let mut s = String::new();
+        s.push(ch);
+        let _ = st.ctx.call(
+            "fillText",
+            &[
+                Value::from(s.as_str()),
+                Value::from(pad_x as f64),
+                Value::from(base_y as f64),
+            ],
+        );
+
+        let img = st.ctx.call(
+            "getImageData",
+            &[
+                Value::from(0.0),
+                Value::from(0.0),
+                Value::from(box_w as f64),
+                Value::from(box_h as f64),
+            ],
+        );
+        let data_val = img.get("data");
+        let nbytes = (box_w as usize) * (box_h as usize) * 4;
+        if st.rgba_scratch.len() < nbytes {
+            st.rgba_scratch.resize(nbytes, 0);
+        }
+        let _ = copy_bytes_to_fero(&mut st.rgba_scratch[..nbytes], &data_val);
+
+        // Tight-crop non-zero alpha bounding box
+        let mut min_x = box_w;
+        let mut min_y = box_h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut found = false;
+        for y in 0..box_h {
+            let row = (y as usize) * (box_w as usize);
+            for x in 0..box_w {
+                let a = st.rgba_scratch[(row + (x as usize)) * 4 + 3];
+                if a > 0 {
+                    found = true;
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if y < min_y {
+                        min_y = y;
+                    }
+                    if x > max_x {
+                        max_x = x;
+                    }
+                    if y > max_y {
+                        max_y = y;
+                    }
+                }
+            }
+        }
+        if !found {
+            return empty;
+        }
+
+        let gw = max_x - min_x + 1;
+        let gh = max_y - min_y + 1;
+        let mut bitmap = vec![0u8; (gw as usize) * (gh as usize)];
+        for y in 0..gh {
+            let sy = (min_y + y) as usize;
+            let dst_row = (y as usize) * (gw as usize);
+            let src_row = sy * (box_w as usize);
+            for x in 0..gw {
+                let sx = (min_x + x) as usize;
+                bitmap[dst_row + (x as usize)] = st.rgba_scratch[(src_row + sx) * 4 + 3];
+            }
+        }
+
+        RasterizedGlyph {
+            metrics: GlyphMetrics {
+                xmin: (min_x as i32) - pad_x,
+                ymin: base_y - ((max_y as i32) + 1),
+                width: gw,
+                height: gh,
+                ..GlyphMetrics::default()
+            },
+            bitmap,
+        }
+    }
+}

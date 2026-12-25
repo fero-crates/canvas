@@ -316,7 +316,7 @@ pub fn bar_chart(canvas: &mut Canvas, rect: Rect, bars: &[BarItem<'_>], theme: &
             cx,
             brect.y - 4.0,
             theme.label_size,
-            Color::WHITE.mul_alpha(0.9),
+            theme.label_color,
         );
 
         canvas.set_text_baseline(TextBaseline::Top);
@@ -407,7 +407,7 @@ pub fn donut_chart(
             cx,
             cy,
             (theme.label_size * 1.35).min(inner_r * 0.65),
-            Color::WHITE,
+            theme.label_color,
         );
     }
 

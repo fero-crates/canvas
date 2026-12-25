@@ -132,15 +132,13 @@ fn vs_main(
     @location(5) grad_b: vec4<f32>,
     @location(6) clip: vec4<f32>,
 ) -> VsOut {
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-    );
-    let c = corners[vid];
+    var c = vec2<f32>(0.0, 0.0);
+    if vid == 1u || vid == 3u || vid == 4u {
+        c.x = 1.0;
+    }
+    if vid == 2u || vid == 4u || vid == 5u {
+        c.y = 1.0;
+    }
     let wx = rect.x + c.x * rect.z;
     let wy = rect.y + c.y * rect.w;
     let ndc_x = wx * vp.size_inv.z * 2.0 - 1.0;
@@ -518,15 +516,13 @@ fn vs_main(
     @location(3) clip: vec4<f32>,
     @location(4) extra: vec4<f32>,
 ) -> VsOut {
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-    );
-    let c = corners[vid];
+    var c = vec2<f32>(0.0, 0.0);
+    if vid == 1u || vid == 3u || vid == 4u {
+        c.x = 1.0;
+    }
+    if vid == 2u || vid == 4u || vid == 5u {
+        c.y = 1.0;
+    }
     let wx = rect.x + c.x * rect.z;
     let wy = rect.y + c.y * rect.w;
     let ndc_x = wx * vp.size_inv.z * 2.0 - 1.0;
@@ -622,15 +618,13 @@ fn vs_main(
     @location(2) color: vec4<f32>,
     @location(3) clip: vec4<f32>,
 ) -> VsOut {
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-    );
-    let c = corners[vid];
+    var c = vec2<f32>(0.0, 0.0);
+    if vid == 1u || vid == 3u || vid == 4u {
+        c.x = 1.0;
+    }
+    if vid == 2u || vid == 4u || vid == 5u {
+        c.y = 1.0;
+    }
     let wx = rect.x + c.x * rect.z;
     let wy = rect.y + c.y * rect.w;
     let ndc_x = wx * vp.size_inv.z * 2.0 - 1.0;
@@ -683,6 +677,8 @@ struct TextLayer {
     atlas: GlyphAtlas,
     atlas_generation: u64,
     fonts: FontCollection,
+    #[cfg(target_arch = "wasm32")]
+    web_font: crate::web_font::WebFontRasterizer,
     staging: Vec<u8>,
     total_glyphs: u32,
 }
@@ -771,18 +767,56 @@ impl TextLayer {
         )?;
         let cap = 512usize;
         let buf = create_vertex_buf(device, "canvas_text_buf", (cap as u64) * TEXT_STRIDE)?;
-        Ok(TextLayer {
+        Ok(Self::from_parts(bgl, bg, pipelines, buf, cap, atlas, gen))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn from_parts(
+        bgl: BindGroupLayout,
+        bg: BindGroup,
+        pipelines: Vec<RenderPipeline>,
+        buf: Buffer,
+        cap: usize,
+        atlas: GlyphAtlas,
+        atlas_generation: u64,
+    ) -> TextLayer {
+        TextLayer {
             bgl,
             bg,
             pipelines,
             buf,
             cap,
             atlas,
-            atlas_generation: gen,
+            atlas_generation,
+            fonts: FontCollection::new(),
+            web_font: crate::web_font::WebFontRasterizer::new(),
+            staging: Vec::new(),
+            total_glyphs: 0,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_parts(
+        bgl: BindGroupLayout,
+        bg: BindGroup,
+        pipelines: Vec<RenderPipeline>,
+        buf: Buffer,
+        cap: usize,
+        atlas: GlyphAtlas,
+        atlas_generation: u64,
+    ) -> TextLayer {
+        TextLayer {
+            bgl,
+            bg,
+            pipelines,
+            buf,
+            cap,
+            atlas,
+            atlas_generation,
             fonts: FontCollection::new(),
             staging: Vec::new(),
             total_glyphs: 0,
-        })
+        }
     }
 
     fn begin_prepare(&mut self) {
@@ -791,8 +825,11 @@ impl TextLayer {
     }
 
     fn measure_text(&self, text: &str, size: f32, font_id: u32) -> Vec2 {
-        if text.is_empty() || self.fonts.is_empty() {
+        if text.is_empty() {
             return Vec2::ZERO;
+        }
+        if self.fonts.is_empty() {
+            return self.measure_text_web_fallback(text, size);
         }
         let style = TextStyle {
             font_size: size.max(4.0),
@@ -802,6 +839,171 @@ impl TextLayer {
         };
         let layout = TextLayout::compute(&self.fonts, text, style, LayoutOptions::default());
         Vec2::new(layout.width(), layout.height())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn measure_text_web_fallback(&self, text: &str, size: f32) -> Vec2 {
+        let w = self.web_font.measure_text(text, size);
+        Vec2::new(w, (size * 1.2).max(4.0))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn measure_text_web_fallback(&self, _text: &str, _size: f32) -> Vec2 {
+        Vec2::ZERO
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn get_or_insert_web_glyph(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        ch: char,
+        px_size: f32,
+    ) -> CanvasResult<text::atlas::CachedGlyph> {
+        let (fid, gid) = crate::web_font::WebFontRasterizer::synth_ids(ch);
+        let key = GlyphCacheKey::new(fid, gid, px_size, 0, false);
+        if let Some(cached) = self.atlas.get_cached(&key) {
+            return Ok(cached);
+        }
+        let rast = self.web_font.rasterize_char(ch, px_size);
+        self.atlas
+            .insert_bitmap(device, queue, key, &rast)
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn lookup_layout_glyph(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        g: &font::PositionedGlyph,
+        sf: f32,
+    ) -> CanvasResult<Option<text::atlas::CachedGlyph>> {
+        if g.glyph_id.0 == 0 && !g.ch.is_whitespace() {
+            return Ok(Some(self.get_or_insert_web_glyph(
+                device,
+                queue,
+                g.ch,
+                g.font_size * sf,
+            )?));
+        }
+        let Some(fnt) = self.fonts.get(g.font_id) else {
+            return Ok(None);
+        };
+        let key = GlyphCacheKey::new(
+            g.font_id,
+            g.glyph_id,
+            g.font_size * sf,
+            g.subpixel_bin,
+            false,
+        );
+        let c = self
+            .atlas
+            .get_or_insert(device, queue, fnt, key, 0)
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        Ok(Some(c))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn lookup_layout_glyph(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        g: &font::PositionedGlyph,
+        sf: f32,
+    ) -> CanvasResult<Option<text::atlas::CachedGlyph>> {
+        let Some(fnt) = self.fonts.get(g.font_id) else {
+            return Ok(None);
+        };
+        let key = GlyphCacheKey::new(
+            g.font_id,
+            g.glyph_id,
+            g.font_size * sf,
+            g.subpixel_bin,
+            false,
+        );
+        let c = self
+            .atlas
+            .get_or_insert(device, queue, fnt, key, 0)
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        Ok(Some(c))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn append_web_text_cmd(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        cmd: &TextCmd,
+        scale_factor: f32,
+    ) -> CanvasResult<()> {
+        let sf = scale_factor.max(0.5);
+        let inv_sf = 1.0 / sf;
+        let total_w = self.web_font.measure_text(&cmd.text, cmd.size);
+        let line_h = (cmd.size * 1.18).max(4.0);
+        let ox = match cmd.align {
+            TextAlign::Left => cmd.x,
+            TextAlign::Center => cmd.x - total_w * 0.5,
+            TextAlign::Right => cmd.x - total_w,
+        };
+        let oy = match cmd.baseline {
+            TextBaseline::Top => cmd.y,
+            TextBaseline::Middle => cmd.y - line_h * 0.5,
+            TextBaseline::Bottom => cmd.y - line_h,
+        };
+        let base_y_logical = oy + cmd.size * 0.92;
+        let color = cmd.color.to_array();
+        let clip = [cmd.clip.x, cmd.clip.y, cmd.clip.right(), cmd.clip.bottom()];
+        let px_size = cmd.size * sf;
+
+        let mut pen = 0.0f32;
+        for ch in cmd.text.chars() {
+            let adv = self.web_font.measure_char(ch, cmd.size);
+            if !ch.is_whitespace() && !ch.is_control() {
+                let cached = self.get_or_insert_web_glyph(device, queue, ch, px_size)?;
+                if cached.width > 0 && cached.height > 0 {
+                    let qw = (cached.width as f32) * inv_sf;
+                    let qh = (cached.height as f32) * inv_sf;
+                    let pen_x = ((ox + pen) * sf).floor() * inv_sf;
+                    let base_y = (base_y_logical * sf).round() * inv_sf;
+                    let qx = pen_x + (cached.xmin as f32) * inv_sf;
+                    let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * inv_sf;
+                    let quad = [
+                        qx,
+                        qy,
+                        qw,
+                        qh,
+                        cached.uv_min[0],
+                        cached.uv_min[1],
+                        cached.uv_max[0],
+                        cached.uv_max[1],
+                        color[0],
+                        color[1],
+                        color[2],
+                        color[3],
+                        clip[0],
+                        clip[1],
+                        clip[2],
+                        clip[3],
+                    ];
+                    self.staging.extend_from_slice(slice_as_bytes(&quad));
+                    self.total_glyphs += 1;
+                }
+            }
+            pen += adv;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append_web_text_cmd(
+        &mut self,
+        _device: &Device,
+        _queue: &Queue,
+        _cmd: &TextCmd,
+        _scale_factor: f32,
+    ) -> CanvasResult<()> {
+        Ok(())
     }
 
     fn push_layout_glyphs(
@@ -816,20 +1018,9 @@ impl TextLayer {
         let inv_sf = 1.0 / sf;
         let (ox, oy, color, clip) = origin_color_clip;
         for g in layout.glyphs().iter() {
-            let Some(fnt) = self.fonts.get(g.font_id) else {
+            let Some(cached) = self.lookup_layout_glyph(device, queue, g, sf)? else {
                 continue;
             };
-            let key = GlyphCacheKey::new(
-                g.font_id,
-                g.glyph_id,
-                g.font_size * sf,
-                g.subpixel_bin,
-                false,
-            );
-            let cached = self
-                .atlas
-                .get_or_insert(device, queue, fnt, key, 0)
-                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
             if cached.width == 0 || cached.height == 0 {
                 continue;
             }
@@ -871,10 +1062,13 @@ impl TextLayer {
         cmds: &[TextCmd],
         scale_factor: f32,
     ) -> CanvasResult<(u32, u32)> {
-        if self.fonts.is_empty() {
-            return Ok((0, 0));
-        }
         let start = self.total_glyphs;
+        if self.fonts.is_empty() {
+            for cmd in cmds.iter() {
+                self.append_web_text_cmd(device, queue, cmd, scale_factor)?;
+            }
+            return Ok((start, self.total_glyphs - start));
+        }
 
         for cmd in cmds.iter() {
             let style = TextStyle {
@@ -1736,7 +1930,14 @@ impl CanvasRenderer {
 
     /// Loads the operating system's default sans-serif (plus optional CJK fallback) font
     /// into this renderer's built-in font collection and returns its font index (`0`).
-    #[cfg(feature = "text")]
+    #[cfg(all(feature = "text", target_arch = "wasm32"))]
+    pub fn load_default_fonts(&mut self) -> CanvasResult<u32> {
+        Ok(0)
+    }
+
+    /// Loads the operating system's default sans-serif (plus optional CJK fallback) font
+    /// into this renderer's built-in font collection and returns its font index (`0`).
+    #[cfg(all(feature = "text", not(target_arch = "wasm32")))]
     pub fn load_default_fonts(&mut self) -> CanvasResult<u32> {
         let sys = SystemFonts::scan();
         let sans = sys.load_default_sans().map_err(|e| {

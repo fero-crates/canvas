@@ -4,9 +4,9 @@
 //! Enabled via the `software` feature. Enable `font` alongside `software` to also rasterize
 //! TrueType/OpenType text on the CPU.
 
-use std::collections::HashMap;
 #[cfg(feature = "font")]
 use std::path::Path;
+use std::{cell::RefCell, collections::HashMap};
 
 #[cfg(feature = "font")]
 use font::{
@@ -192,10 +192,21 @@ impl ClipMasks {
 #[cfg(feature = "font")]
 struct SoftTextLayer {
     fonts: FontCollection,
+    #[cfg(target_arch = "wasm32")]
+    web_font: crate::web_font::WebFontRasterizer,
 }
 
 #[cfg(feature = "font")]
 impl SoftTextLayer {
+    #[cfg(target_arch = "wasm32")]
+    fn new() -> SoftTextLayer {
+        SoftTextLayer {
+            fonts: FontCollection::new(),
+            web_font: crate::web_font::WebFontRasterizer::new(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn new() -> SoftTextLayer {
         SoftTextLayer {
             fonts: FontCollection::new(),
@@ -203,8 +214,11 @@ impl SoftTextLayer {
     }
 
     fn measure_text(&self, text: &str, size: f32, font_id: u32) -> Vec2 {
-        if text.is_empty() || self.fonts.is_empty() {
+        if text.is_empty() {
             return Vec2::ZERO;
+        }
+        if self.fonts.is_empty() {
+            return self.measure_text_web_fallback(text, size);
         }
         let style = TextStyle {
             font_size: size.max(4.0),
@@ -214,6 +228,17 @@ impl SoftTextLayer {
         };
         let layout = TextLayout::compute(&self.fonts, text, style, LayoutOptions::default());
         Vec2::new(layout.width(), layout.height())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn measure_text_web_fallback(&self, text: &str, size: f32) -> Vec2 {
+        let w = self.web_font.measure_text(text, size);
+        Vec2::new(w, (size * 1.2).max(4.0))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn measure_text_web_fallback(&self, _text: &str, _size: f32) -> Vec2 {
+        Vec2::ZERO
     }
 
     fn raster_layout(
@@ -299,6 +324,105 @@ impl SoftTextLayer {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn draw_web_text_cmd(
+        &self,
+        fb: &mut FrameBuf,
+        masks: &ClipMasks,
+        cmd: &TextCmd,
+        state: (BlendMode, u32),
+        cache: &mut HashMap<(usize, u16, u32, u8), RasterizedGlyph>,
+    ) {
+        let (blend, clip_id) = state;
+        let sf = fb.sf;
+        let clip = [cmd.clip.x, cmd.clip.y, cmd.clip.right(), cmd.clip.bottom()];
+        let cx0 = ((clip[0] * sf).floor().max(0.0) as u32).min(fb.w);
+        let cy0 = ((clip[1] * sf).floor().max(0.0) as u32).min(fb.h);
+        let cx1 = ((clip[2] * sf).ceil().max(0.0) as u32).min(fb.w);
+        let cy1 = ((clip[3] * sf).ceil().max(0.0) as u32).min(fb.h);
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        let total_w = self.web_font.measure_text(&cmd.text, cmd.size);
+        let line_h = (cmd.size * 1.18).max(4.0);
+        let ox = match cmd.align {
+            TextAlign::Left => cmd.x,
+            TextAlign::Center => cmd.x - total_w * 0.5,
+            TextAlign::Right => cmd.x - total_w,
+        };
+        let oy = match cmd.baseline {
+            TextBaseline::Top => cmd.y,
+            TextBaseline::Middle => cmd.y - line_h * 0.5,
+            TextBaseline::Bottom => cmd.y - line_h,
+        };
+        let base_y_logical = oy + cmd.size * 0.92;
+        let px_size = (cmd.size * sf).max(1.0);
+        let size_q = (px_size * 4.0).round() as u32;
+        let color = cmd.color;
+
+        let mut pen = 0.0f32;
+        for ch in cmd.text.chars() {
+            let adv = self.web_font.measure_char(ch, cmd.size);
+            if !ch.is_whitespace() && !ch.is_control() {
+                let (fid, gid) = crate::web_font::WebFontRasterizer::synth_ids(ch);
+                let key = (fid.0, gid.0, size_q, 0u8);
+                if !cache.contains_key(&key) {
+                    cache.insert(key, self.web_font.rasterize_char(ch, px_size));
+                }
+                if let Some(rg) = cache.get(&key) {
+                    let gw = rg.metrics.width;
+                    let gh = rg.metrics.height;
+                    if gw > 0 && gh > 0 {
+                        let pen_x = ((ox + pen) * sf).floor() as i32;
+                        let base_y = (base_y_logical * sf).round() as i32;
+                        let gx0 = pen_x + rg.metrics.xmin;
+                        let gy0 = base_y - (rg.metrics.ymin + (gh as i32));
+                        let x_start = gx0.max(cx0 as i32);
+                        let y_start = gy0.max(cy0 as i32);
+                        let x_end = (gx0 + (gw as i32)).min(cx1 as i32);
+                        let y_end = (gy0 + (gh as i32)).min(cy1 as i32);
+                        let mut py = y_start;
+                        while py < y_end {
+                            let by = (py - gy0) as u32;
+                            let row_off = (by as usize) * (gw as usize);
+                            let mut px = x_start;
+                            while px < x_end {
+                                let bx = (px - gx0) as u32;
+                                let cov = (rg.bitmap[row_off + (bx as usize)] as f32) / 255.0;
+                                if cov > 0.002 {
+                                    let a =
+                                        color.a * cov * masks.sample(clip_id, px as u32, py as u32);
+                                    if a > 0.003 {
+                                        fb.blend_pixel(
+                                            px as u32,
+                                            py as u32,
+                                            [color.r * a, color.g * a, color.b * a, a],
+                                            blend,
+                                        );
+                                    }
+                                }
+                                px += 1;
+                            }
+                            py += 1;
+                        }
+                    }
+                }
+            }
+            pen += adv;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_web_text_cmd(
+        &self,
+        _fb: &mut FrameBuf,
+        _masks: &ClipMasks,
+        _cmd: &TextCmd,
+        _state: (BlendMode, u32),
+        _cache: &mut HashMap<(usize, u16, u32, u8), RasterizedGlyph>,
+    ) {
+    }
+
     fn draw_text_cmds(
         &self,
         fb: &mut FrameBuf,
@@ -308,6 +432,9 @@ impl SoftTextLayer {
         cache: &mut HashMap<(usize, u16, u32, u8), RasterizedGlyph>,
     ) {
         if self.fonts.is_empty() {
+            for cmd in cmds.iter() {
+                self.draw_web_text_cmd(fb, masks, cmd, state, cache);
+            }
             return;
         }
         for cmd in cmds.iter() {
@@ -463,6 +590,7 @@ pub struct SoftwareRenderer {
     images: HashMap<u32, Image>,
     next_image_id: u32,
     text: SoftTextLayer,
+    glyph_cache: RefCell<GlyphCache>,
 }
 
 impl Default for SoftwareRenderer {
@@ -478,6 +606,7 @@ impl SoftwareRenderer {
             images: HashMap::new(),
             next_image_id: 1,
             text: SoftTextLayer::new(),
+            glyph_cache: RefCell::new(new_glyph_cache()),
         }
     }
 
@@ -502,7 +631,14 @@ impl SoftwareRenderer {
 
     /// Loads the operating system's default sans-serif (plus optional CJK fallback) font
     /// into this renderer's font collection and returns its font index (`0`).
-    #[cfg(feature = "font")]
+    #[cfg(all(feature = "font", target_arch = "wasm32"))]
+    pub fn load_default_fonts(&mut self) -> CanvasResult<u32> {
+        Ok(0)
+    }
+
+    /// Loads the operating system's default sans-serif (plus optional CJK fallback) font
+    /// into this renderer's built-in font collection and returns its font index (`0`).
+    #[cfg(all(feature = "font", not(target_arch = "wasm32")))]
     pub fn load_default_fonts(&mut self) -> CanvasResult<u32> {
         let sys = SystemFonts::scan();
         let sans = sys.load_default_sans().map_err(|e| {
@@ -581,7 +717,7 @@ impl SoftwareRenderer {
         let fb_h = ((canvas.height() * sf).round() as u32).max(1);
         let mut fb = FrameBuf::new(fb_w, fb_h, sf, clear);
         let masks = ClipMasks::build(fb_w, fb_h, sf, &canvas.clip_verts, &canvas.clip_masks);
-        let mut glyph_cache = new_glyph_cache();
+        let mut glyph_cache = self.glyph_cache.borrow_mut();
 
         for batch in canvas.batches.iter() {
             match *batch {
@@ -750,15 +886,29 @@ fn raster_sdf_quad(
     let kind = q.params[3];
     let gmode = q.grad_a[0];
 
+    let is_stroke = kind >= 0.5 && kind < 1.5;
+    let ring_pad = rad.max(sw) + 2.5;
+    let skip_x0 = ((rx + ring_pad) * fb.sf).ceil().max(0.0) as u32;
+    let skip_x1 = ((rx + rw - ring_pad) * fb.sf).floor().max(0.0) as u32;
+
     for py in y0..y1 {
         let wy = ((py as f32) + 0.5) * fb.inv_sf;
         if wy < q.clip[1] || wy > q.clip[3] {
             continue;
         }
         let ly = wy - ry;
-        for px in x0..x1 {
+        let can_skip_mid = is_stroke && skip_x0 < skip_x1 && ly > ring_pad && ly < rh - ring_pad;
+        let mut px = x0;
+        while px < x1 {
+            if can_skip_mid && px == skip_x0 {
+                px = skip_x1;
+                if px >= x1 {
+                    break;
+                }
+            }
             let wx = ((px as f32) + 0.5) * fb.inv_sf;
             if wx < q.clip[0] || wx > q.clip[2] {
+                px += 1;
                 continue;
             }
             let lx = wx - rx;
@@ -774,6 +924,13 @@ fn raster_sdf_quad(
                 let dist = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad;
                 let t = (1.0 - (dist + blur * 0.35) / (blur * 1.75)).clamp(0.0, 1.0);
                 t * t * (3.0 - 2.0 * t)
+            } else if kind < 0.5
+                && lx > rad + 1.5
+                && lx < rw - rad - 1.5
+                && ly > rad + 1.5
+                && ly < rh - rad - 1.5
+            {
+                1.0
             } else {
                 let qx = (lx - rw * 0.5).abs() - (rw * 0.5 - rad);
                 let qy = (ly - rh * 0.5).abs() - (rh * 0.5 - rad);
@@ -791,6 +948,7 @@ fn raster_sdf_quad(
 
             cov *= masks.sample(clip_id, px, py);
             if cov < 0.004 {
+                px += 1;
                 continue;
             }
 
@@ -822,6 +980,7 @@ fn raster_sdf_quad(
 
             let a = col[3] * cov;
             fb.blend_pixel(px, py, [col[0] * a, col[1] * a, col[2] * a, a], blend);
+            px += 1;
         }
     }
 }
