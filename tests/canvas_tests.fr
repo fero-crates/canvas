@@ -372,6 +372,7 @@ fn test_gpu_rendering_suite() {
     run_gpu_offscreen_render_and_readback();
     run_gpu_clip_path_pattern_conic_and_shadow();
     run_gpu_measure_text_and_draw_text_layout();
+    run_gpu_srgb_and_unorm_color_parity();
 }
 
 #[cfg(feature = "gpu")]
@@ -999,6 +1000,131 @@ fn test_software_renderer_parity() {
 
     renderer.unregister_image(tile_id);
     renderer.unregister_image(sprite_id);
+}
+
+#[cfg(feature = "gpu")]
+fn run_gpu_srgb_and_unorm_color_parity() {
+    use gpu::{
+        Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
+        Extent3d, Instance, LoadOp, Origin3d, PowerPreference, RenderPassColorAttachment,
+        RenderPassDescriptor, RequestAdapterOptions, StoreOp, TexelCopyBufferInfo,
+        TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
+        TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    };
+    use image::{ColorType, Image};
+
+    let instance = Instance::new(Backends::PRIMARY);
+    let Ok(adapter) = instance.request_adapter(&RequestAdapterOptions {
+        power_preference: PowerPreference::HighPerformance,
+    }) else {
+        return;
+    };
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .expect("request_device failed");
+
+    let render_target = |fmt: TextureFormat| -> ([u8; 4], [u8; 4]) {
+        let mut renderer = CanvasRenderer::new(&device, fmt).expect("CanvasRenderer::new failed");
+        let img = Image::from_rgba_fill(8, 8, ColorType::Rgba8, [30, 41, 59, 255]);
+        let img_id = renderer
+            .register_image(&device, &queue, &img)
+            .expect("register_image failed");
+
+        let mut ctx = Canvas::new(64.0, 64.0);
+        ctx.fill_rect(
+            Rect::new(0.0, 0.0, 32.0, 64.0),
+            Paint::color(Color::rgba(30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0, 1.0)),
+        );
+        ctx.draw_image(img_id, Rect::new(32.0, 0.0, 32.0, 64.0));
+        renderer
+            .prepare(&device, &queue, &ctx, 1.0)
+            .expect("prepare failed");
+
+        let tex = device
+            .create_texture(&TextureDescriptor {
+                label: Some("canvas_srgb_parity_tex"),
+                size: Extent3d::d2(64, 64),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: fmt,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            })
+            .expect("create_texture failed");
+        let view = tex
+            .create_view(&TextureViewDescriptor::default())
+            .expect("create_view failed");
+        let read_buf = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("canvas_srgb_parity_rb"),
+                size: 64 * 64 * 4,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("create_buffer failed");
+
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        {
+            let atts = [RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(gpu::Color::BLACK),
+                store_op: StoreOp::Store,
+            }];
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: None,
+                color_attachments: &atts,
+                depth_stencil_attachment: None,
+            });
+            renderer.render(&mut pass);
+        }
+        enc.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &read_buf,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(64 * 4),
+                    rows_per_image: Some(64),
+                },
+            },
+            Extent3d::d2(64, 64),
+        );
+        queue.submit(vec![enc.finish()]).expect("submit failed");
+        let bytes = read_buf
+            .read_blocking(&device, 0, 64 * 64 * 4)
+            .expect("read_blocking failed");
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 64 + x) * 4;
+            [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]
+        };
+        let out = (px(16, 32), px(48, 32));
+        renderer.unregister_image(img_id);
+        out
+    };
+
+    let (unorm_rect, unorm_img) = render_target(TextureFormat::Rgba8Unorm);
+    let (srgb_rect, srgb_img) = render_target(TextureFormat::Rgba8UnormSrgb);
+
+    for (label, p) in [
+        ("unorm_rect", unorm_rect),
+        ("unorm_img", unorm_img),
+        ("srgb_rect", srgb_rect),
+        ("srgb_img", srgb_img),
+    ] {
+        assert!(
+            (p[0] as i32 - 30).abs() <= 1
+                && (p[1] as i32 - 41).abs() <= 1
+                && (p[2] as i32 - 59).abs() <= 1,
+            "{label} expected ~(30, 41, 59), got {:?}",
+            p
+        );
+    }
 }
 
 #[cfg(all(feature = "software", feature = "font"))]

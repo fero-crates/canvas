@@ -48,7 +48,26 @@ const TEXT_STRIDE: u64 = 64; // 4 * vec4<f32>
 const SDF_WGSL: &str = r#"
 struct Viewport {
     size_inv: vec4<f32>,
+    flags: vec4<f32>,
 };
+
+fn srgb_to_linear_c(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn to_target_rgb(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if is_srgb > 0.5 {
+        return vec3<f32>(
+            srgb_to_linear_c(rgb.x),
+            srgb_to_linear_c(rgb.y),
+            srgb_to_linear_c(rgb.z),
+        );
+    }
+    return rgb;
+}
 
 @group(0) @binding(0) var<uniform> vp: Viewport;
 @group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
@@ -224,14 +243,34 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
     }
 
     let a = col.w * cov;
-    return vec4<f32>(col.x * a, col.y * a, col.z * a, a);
+    let rgb = to_target_rgb(col.xyz, vp.flags.x);
+    return vec4<f32>(rgb.x * a, rgb.y * a, rgb.z * a, a);
 }
 "#;
 
 const PATH_WGSL: &str = r#"
 struct Viewport {
     size_inv: vec4<f32>,
+    flags: vec4<f32>,
 };
+
+fn srgb_to_linear_c(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn to_target_rgb(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if is_srgb > 0.5 {
+        return vec3<f32>(
+            srgb_to_linear_c(rgb.x),
+            srgb_to_linear_c(rgb.y),
+            srgb_to_linear_c(rgb.z),
+        );
+    }
+    return rgb;
+}
 
 @group(0) @binding(0) var<uniform> vp: Viewport;
 @group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
@@ -285,13 +324,15 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
     if a < 0.003 {
         discard;
     }
-    return vec4<f32>(frag.color.x * a, frag.color.y * a, frag.color.z * a, a);
+    let rgb = to_target_rgb(frag.color.xyz, vp.flags.x);
+    return vec4<f32>(rgb.x * a, rgb.y * a, rgb.z * a, a);
 }
 "#;
 
 const CLIP_MASK_WGSL: &str = r#"
 struct Viewport {
     size_inv: vec4<f32>,
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> vp: Viewport;
@@ -335,6 +376,7 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
 const PATTERN_WGSL: &str = r#"
 struct Viewport {
     size_inv: vec4<f32>,
+    flags: vec4<f32>,
 };
 
 struct ImageInfo {
@@ -425,7 +467,26 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
 const IMAGE_WGSL: &str = r#"
 struct Viewport {
     size_inv: vec4<f32>,
+    flags: vec4<f32>,
 };
+
+fn srgb_to_linear_c(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn to_target_rgb(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if is_srgb > 0.5 {
+        return vec3<f32>(
+            srgb_to_linear_c(rgb.x),
+            srgb_to_linear_c(rgb.y),
+            srgb_to_linear_c(rgb.z),
+        );
+    }
+    return rgb;
+}
 
 @group(0) @binding(0) var<uniform> vp: Viewport;
 @group(0) @binding(1) var img_tex: texture_2d<f32>;
@@ -503,12 +564,13 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
         cov = sstep(0.65, -0.65, dist);
     }
 
-    let out_c = texel * frag.tint;
-    let a = out_c.w * cov * mask_v;
+    let tint_rgb = to_target_rgb(frag.tint.xyz, vp.flags.x);
+    let out_rgb = texel.xyz * tint_rgb;
+    let a = texel.w * frag.tint.w * cov * mask_v;
     if a < 0.004 {
         discard;
     }
-    return vec4<f32>(out_c.x * a, out_c.y * a, out_c.z * a, a);
+    return vec4<f32>(out_rgb.x * a, out_rgb.y * a, out_rgb.z * a, a);
 }
 "#;
 
@@ -516,7 +578,26 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
 const TEXT_WGSL: &str = r#"
 struct Viewport {
     size_inv: vec4<f32>,
+    flags: vec4<f32>,
 };
+
+fn srgb_to_linear_c(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn to_target_rgb(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if is_srgb > 0.5 {
+        return vec3<f32>(
+            srgb_to_linear_c(rgb.x),
+            srgb_to_linear_c(rgb.y),
+            srgb_to_linear_c(rgb.z),
+        );
+    }
+    return rgb;
+}
 
 @group(0) @binding(0) var<uniform> vp: Viewport;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
@@ -582,7 +663,8 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
     if a < 0.004 {
         discard;
     }
-    return vec4<f32>(frag.color.x * a, frag.color.y * a, frag.color.z * a, a);
+    let rgb = to_target_rgb(frag.color.xyz, vp.flags.x);
+    return vec4<f32>(rgb.x * a, rgb.y * a, rgb.z * a, a);
 }
 "#;
 
@@ -1000,6 +1082,7 @@ enum RenderOp {
 /// repeating texture patterns, arbitrary path clipping masks, rounded image sprites, and HiDPI
 /// text in exact painter's order.
 pub struct CanvasRenderer {
+    target_is_srgb: bool,
     vp_buf: Buffer,
     vp_bg: BindGroup,
     clip_bgl: BindGroupLayout,
@@ -1038,10 +1121,14 @@ impl CanvasRenderer {
     /// Creates a new [`CanvasRenderer`] targeting swapchain or offscreen textures of
     /// `target_format`.
     pub fn new(device: &Device, target_format: TextureFormat) -> CanvasResult<CanvasRenderer> {
+        let target_is_srgb = matches!(
+            target_format,
+            TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
+        );
         let vp_buf = device
             .create_buffer(&BufferDescriptor {
                 label: Some("canvas_vp"),
-                size: 16,
+                size: 32,
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -1467,6 +1554,7 @@ impl CanvasRenderer {
         let text = TextLayer::new(device, &vp_buf, &clip_bgl, target_format)?;
 
         Ok(CanvasRenderer {
+            target_is_srgb,
             vp_buf,
             vp_bg,
             clip_bgl,
@@ -1524,7 +1612,11 @@ impl CanvasRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba8UnormSrgb,
+                format: if self.target_is_srgb {
+                    TextureFormat::Rgba8UnormSrgb
+                } else {
+                    TextureFormat::Rgba8Unorm
+                },
                 usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             })
             .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
@@ -1721,7 +1813,8 @@ impl CanvasRenderer {
     ) -> CanvasResult<()> {
         let vw = canvas.width().max(1.0);
         let vh = canvas.height().max(1.0);
-        let vp_vals = [vw, vh, 1.0 / vw, 1.0 / vh];
+        let srgb_flag = if self.target_is_srgb { 1.0f32 } else { 0.0f32 };
+        let vp_vals = [vw, vh, 1.0 / vw, 1.0 / vh, srgb_flag, 0.0, 0.0, 0.0];
         queue
             .write_buffer(&self.vp_buf, 0, slice_as_bytes(&vp_vals))
             .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
