@@ -680,6 +680,7 @@ struct TextLayer {
     fonts: FontCollection,
     #[cfg(target_arch = "wasm32")]
     web_font: crate::web_font::WebFontRasterizer,
+    layout_cache: HashMap<(u32, u32, u32, String), std::sync::Arc<TextLayout>>,
     staging: Vec<u8>,
     total_glyphs: u32,
 }
@@ -796,6 +797,7 @@ impl TextLayer {
             atlas_generation,
             fonts: FontCollection::new(),
             web_font: crate::web_font::WebFontRasterizer::new(),
+            layout_cache: HashMap::new(),
             staging: Vec::new(),
             total_glyphs: 0,
         }
@@ -820,6 +822,7 @@ impl TextLayer {
             atlas,
             atlas_generation,
             fonts: FontCollection::new(),
+            layout_cache: HashMap::new(),
             staging: Vec::new(),
             total_glyphs: 0,
         }
@@ -1084,15 +1087,32 @@ impl TextLayer {
             return Ok((start, self.total_glyphs - start));
         }
 
+        let font_count = self.fonts.len() as u32;
         for cmd in cmds.iter() {
-            let style = TextStyle {
-                font_size: cmd.size,
-                font_id: FontId(cmd.font_id as usize),
-                line_height: None,
-                letter_spacing: 0.0,
+            let size_q = (cmd.size.max(1.0) * 16.0).round() as u32;
+            let key = (cmd.font_id, size_q, font_count, cmd.text.clone());
+            let layout = if let Some(cached) = self.layout_cache.get(&key) {
+                std::sync::Arc::clone(cached)
+            } else {
+                if self.layout_cache.len() >= 2048 {
+                    self.layout_cache.clear();
+                }
+                let style = TextStyle {
+                    font_size: cmd.size,
+                    font_id: FontId(cmd.font_id as usize),
+                    line_height: None,
+                    letter_spacing: 0.0,
+                };
+                let computed = std::sync::Arc::new(TextLayout::compute(
+                    &self.fonts,
+                    &cmd.text,
+                    style,
+                    LayoutOptions::default(),
+                ));
+                self.layout_cache
+                    .insert(key, std::sync::Arc::clone(&computed));
+                computed
             };
-            let layout =
-                TextLayout::compute(&self.fonts, &cmd.text, style, LayoutOptions::default());
             let ox = match cmd.align {
                 TextAlign::Left => cmd.x,
                 TextAlign::Center => cmd.x - layout.width() * 0.5,
@@ -1168,13 +1188,19 @@ impl TextLayer {
         pass: &mut RenderPass,
         blend: BlendMode,
         clip_bg: &BindGroup,
+        rebind_pipe: bool,
+        rebind_clip: bool,
         start: u32,
         count: u32,
     ) {
-        pass.set_pipeline(&self.pipelines[blend.index()]);
-        pass.set_bind_group(0, &self.bg);
-        pass.set_bind_group(1, clip_bg);
-        pass.set_vertex_buffer(0, &self.buf, 0);
+        if rebind_pipe {
+            pass.set_pipeline(&self.pipelines[blend.index()]);
+            pass.set_bind_group(0, &self.bg);
+            pass.set_vertex_buffer(0, &self.buf, 0);
+        }
+        if rebind_pipe || rebind_clip {
+            pass.set_bind_group(1, clip_bg);
+        }
         pass.draw(6, count, 0, start);
     }
 }
@@ -1225,6 +1251,8 @@ impl TextLayer {
         _pass: &mut RenderPass,
         _blend: BlendMode,
         _clip_bg: &BindGroup,
+        _rebind_pipe: bool,
+        _rebind_clip: bool,
         _start: u32,
         _count: u32,
     ) {
@@ -2333,8 +2361,16 @@ impl CanvasRenderer {
     }
 
     /// Executes all prepared draw batches in exact painter's order inside an active
-    /// `gpu::RenderPass`.
+    /// `gpu::RenderPass`, deduplicating redundant pipeline and bind-group switches to keep DX12
+    /// descriptor-heap pressure minimal and draw throughput high.
     pub fn render(&self, pass: &mut RenderPass) {
+        // Track `(family, blend_idx, img_id, clip_id)` so consecutive ops sharing the same
+        // pipeline/root-signature skip redundant `set_pipeline` and `set_bind_group` calls.
+        let mut last_fam: u8 = 255;
+        let mut last_blend: usize = usize::MAX;
+        let mut last_clip: u32 = u32::MAX;
+        let mut last_img: u32 = u32::MAX;
+
         for op in self.ops.iter() {
             match *op {
                 RenderOp::Sdf {
@@ -2343,11 +2379,23 @@ impl CanvasRenderer {
                     start,
                     count,
                 } => {
-                    pass.set_pipeline(&self.sdf_pipelines[blend.index()]);
-                    pass.set_bind_group(0, &self.vp_bg);
-                    pass.set_bind_group(1, self.clip_bg(clip_id));
-                    pass.set_vertex_buffer(0, &self.sdf_buf, 0);
+                    let b = blend.index();
+                    let same_pipe = last_fam == 0 && last_blend == b;
+                    if !same_pipe {
+                        pass.set_pipeline(&self.sdf_pipelines[b]);
+                        if last_fam != 0 && last_fam != 1 {
+                            pass.set_bind_group(0, &self.vp_bg);
+                        }
+                        pass.set_vertex_buffer(0, &self.sdf_buf, 0);
+                    }
+                    if (!same_pipe && last_fam != 1) || last_clip != clip_id {
+                        pass.set_bind_group(1, self.clip_bg(clip_id));
+                    }
                     pass.draw(6, count, 0, start);
+                    last_fam = 0;
+                    last_blend = b;
+                    last_clip = clip_id;
+                    last_img = u32::MAX;
                 }
                 RenderOp::Path {
                     blend,
@@ -2355,11 +2403,23 @@ impl CanvasRenderer {
                     start,
                     count,
                 } => {
-                    pass.set_pipeline(&self.path_pipelines[blend.index()]);
-                    pass.set_bind_group(0, &self.vp_bg);
-                    pass.set_bind_group(1, self.clip_bg(clip_id));
-                    pass.set_vertex_buffer(0, &self.path_buf, 0);
+                    let b = blend.index();
+                    let same_pipe = last_fam == 1 && last_blend == b;
+                    if !same_pipe {
+                        pass.set_pipeline(&self.path_pipelines[b]);
+                        if last_fam != 0 && last_fam != 1 {
+                            pass.set_bind_group(0, &self.vp_bg);
+                        }
+                        pass.set_vertex_buffer(0, &self.path_buf, 0);
+                    }
+                    if (!same_pipe && last_fam != 0) || last_clip != clip_id {
+                        pass.set_bind_group(1, self.clip_bg(clip_id));
+                    }
                     pass.draw(count, 1, start, 0);
+                    last_fam = 1;
+                    last_blend = b;
+                    last_clip = clip_id;
+                    last_img = u32::MAX;
                 }
                 RenderOp::Pattern {
                     blend,
@@ -2369,11 +2429,23 @@ impl CanvasRenderer {
                     count,
                 } => {
                     if let Some(gpu_img) = self.images.get(&image.0) {
-                        pass.set_pipeline(&self.pattern_pipelines[blend.index()]);
-                        pass.set_bind_group(0, &gpu_img.pattern_bg);
-                        pass.set_bind_group(1, self.clip_bg(clip_id));
-                        pass.set_vertex_buffer(0, &self.pattern_buf, 0);
+                        let b = blend.index();
+                        let same_pipe = last_fam == 2 && last_blend == b;
+                        if !same_pipe {
+                            pass.set_pipeline(&self.pattern_pipelines[b]);
+                            pass.set_vertex_buffer(0, &self.pattern_buf, 0);
+                        }
+                        if !same_pipe || last_img != image.0 {
+                            pass.set_bind_group(0, &gpu_img.pattern_bg);
+                        }
+                        if !same_pipe || last_clip != clip_id {
+                            pass.set_bind_group(1, self.clip_bg(clip_id));
+                        }
                         pass.draw(count, 1, start, 0);
+                        last_fam = 2;
+                        last_blend = b;
+                        last_clip = clip_id;
+                        last_img = image.0;
                     }
                 }
                 RenderOp::Image {
@@ -2384,11 +2456,23 @@ impl CanvasRenderer {
                     count,
                 } => {
                     if let Some(gpu_img) = self.images.get(&image.0) {
-                        pass.set_pipeline(&self.image_pipelines[blend.index()]);
-                        pass.set_bind_group(0, &gpu_img.bind_group);
-                        pass.set_bind_group(1, self.clip_bg(clip_id));
-                        pass.set_vertex_buffer(0, &self.image_buf, 0);
+                        let b = blend.index();
+                        let same_pipe = last_fam == 3 && last_blend == b;
+                        if !same_pipe {
+                            pass.set_pipeline(&self.image_pipelines[b]);
+                            pass.set_vertex_buffer(0, &self.image_buf, 0);
+                        }
+                        if !same_pipe || last_img != image.0 {
+                            pass.set_bind_group(0, &gpu_img.bind_group);
+                        }
+                        if !same_pipe || last_clip != clip_id {
+                            pass.set_bind_group(1, self.clip_bg(clip_id));
+                        }
                         pass.draw(6, count, 0, start);
+                        last_fam = 3;
+                        last_blend = b;
+                        last_clip = clip_id;
+                        last_img = image.0;
                     }
                 }
                 RenderOp::Text {
@@ -2397,8 +2481,22 @@ impl CanvasRenderer {
                     start,
                     count,
                 } => {
-                    self.text
-                        .render(pass, blend, self.clip_bg(clip_id), start, count);
+                    let b = blend.index();
+                    let rebind_pipe = last_fam != 4 || last_blend != b;
+                    let rebind_clip = last_clip != clip_id;
+                    self.text.render(
+                        pass,
+                        blend,
+                        self.clip_bg(clip_id),
+                        rebind_pipe,
+                        rebind_clip,
+                        start,
+                        count,
+                    );
+                    last_fam = 4;
+                    last_blend = b;
+                    last_clip = clip_id;
+                    last_img = u32::MAX;
                 }
             }
         }
@@ -2547,12 +2645,22 @@ fn build_blend_pipelines(
     Ok(pipes)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn vertex_buf_usage() -> BufferUsages {
+    BufferUsages::VERTEX | BufferUsages::COPY_DST | BufferUsages::MAP_WRITE
+}
+
+#[cfg(target_arch = "wasm32")]
+fn vertex_buf_usage() -> BufferUsages {
+    BufferUsages::VERTEX | BufferUsages::COPY_DST
+}
+
 fn create_vertex_buf(device: &Device, label: &str, size: u64) -> CanvasResult<Buffer> {
     device
         .create_buffer(&BufferDescriptor {
             label: Some(label),
             size: size.max(64),
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            usage: vertex_buf_usage(),
             mapped_at_creation: false,
         })
         .map_err(|e| CanvasError::Gpu(format!("{}", e)))
