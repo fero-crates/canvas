@@ -1,6 +1,6 @@
 [package]
 name = "canvas"
-version = "0.2.5"
+version = "0.2.6"
 description = "Cross-platform, GPU-accelerated 2D vector graphics, charts, and HUD drawing library inspired by HTML5 Canvas 2D for Fero"
 license = "MIT"
 repository = "https://github.com/fero-crates/canvas"
@@ -9,6 +9,7 @@ categories = ["graphics", "game-development", "gui"]
 keywords = ["canvas", "2d", "vector", "charts", "graphics"]
 
 [dependencies]
+errors = "0.1"
 math = "0.2.1"
 image = { version = "0.3.0", optional = true }
 gpu = { version = "0.3.9", optional = true }
