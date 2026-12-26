@@ -63,6 +63,7 @@ jobs:
       - name: Run CPU-only and software-renderer tests
         run: |
           fero test --no-default-features --check -D warnings
+          fero test --no-default-features -F image --check -D warnings
           fero test --no-default-features -F software --check -D warnings
           fero test --no-default-features -F software,font --check -D warnings
           fero test --all-features --check -D warnings
@@ -85,6 +86,7 @@ jobs:
           fero check -D warnings --target windows-x64
           fero check -D warnings --target js-wasm32
           fero check -D warnings --no-default-features --target linux-x64
+          fero check -D warnings --no-default-features --target js-wasm32
           fero check -D warnings --no-default-features -F gpu --target linux-x64
           fero check -D warnings --no-default-features -F gpu --target js-wasm32
           fero check -D warnings --no-default-features -F software,font --target linux-x64

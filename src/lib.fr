@@ -3,7 +3,7 @@
 //! `text`.
 //!
 //! # Quick Start
-//! ```fero,no_run
+//! ```fero
 //! use canvas::prelude::*;
 //!
 //! // Record 2D vector art, rounded cards, gradients, and charts in immediate mode:
@@ -33,21 +33,23 @@
 //!     1.5,
 //! );
 //! ctx.draw_text("GAME TELEMETRY", 60.0, 62.0, 18.0, Color::WHITE);
-//!
-//! // Then upload & render in exact painter's order on top of any `gpu::RenderPass`:
-//! // renderer.prepare(&device, &queue, &ctx, scale_factor).unwrap();
-//! // renderer.render(&mut rpass);
+//! assert!(ctx.draw_batch_count() > 0);
 //! ```
+//!
+//! Pass the recorded [`Canvas`] to [`CanvasRenderer`] (GPU `gpu::RenderPass`) or
+//! [`SoftwareRenderer`] (pure-CPU `image::Image`) to rasterize in exact painter's order.
 //!
 //! # Feature Flags
 //! - `gpu` (default): Enables [`CanvasRenderer`] backed by `gpu` (Metal, Direct3D 12, Vulkan,
-//!   WebGPU).
+//!   WebGPU); implies `image`.
 //! - `text` (default): Enables HiDPI TrueType/OpenType GPU text rendering via `font` +
 //!   `text::GlyphAtlas` (implies `font` and `gpu`).
 //! - `software`: Enables the pure-CPU [`SoftwareRenderer`] rasterizing any [`Canvas`] directly into
-//!   an `image::Image` with zero GPU requirement.
+//!   an `image::Image` with zero GPU requirement; implies `image`.
 //! - `font`: Enables CPU TrueType font loading, [`Canvas::draw_text_layout`], and text rendering
 //!   for [`SoftwareRenderer`] without requiring `gpu`.
+//! - `image`: Enables `image::Color` conversion (`Color::from_image_color`) and `image::Image`
+//!   integration (automatically enabled by `gpu` and `software`).
 
 #![deny(missing_docs)]
 

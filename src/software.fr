@@ -712,9 +712,40 @@ impl SoftwareRenderer {
         scale_factor: f32,
         clear: Color,
     ) -> CanvasResult<Image> {
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return Err(CanvasError::InvalidParameter(
+                "scale_factor must be finite and positive".to_string(),
+            ));
+        }
+        let cw = canvas.width();
+        let ch = canvas.height();
+        if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
+            return Err(CanvasError::InvalidParameter(
+                "canvas dimensions must be finite and positive".to_string(),
+            ));
+        }
         let sf = scale_factor.max(0.5);
-        let fb_w = ((canvas.width() * sf).round() as u32).max(1);
-        let fb_h = ((canvas.height() * sf).round() as u32).max(1);
+        const MAX_DIM: f32 = 16384.0;
+        const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+        let raw_w = (cw * sf).round();
+        let raw_h = (ch * sf).round();
+        if !raw_w.is_finite() || !raw_h.is_finite() || raw_w > MAX_DIM || raw_h > MAX_DIM {
+            return Err(CanvasError::InvalidParameter(
+                "framebuffer dimensions exceed maximum supported size (16384x16384)".to_string(),
+            ));
+        }
+        let fb_w = (raw_w as u32).max(1);
+        let fb_h = (raw_h as u32).max(1);
+        let Some(pixel_count) = (fb_w as u64).checked_mul(fb_h as u64) else {
+            return Err(CanvasError::InvalidParameter(
+                "framebuffer pixel count overflow".to_string(),
+            ));
+        };
+        if pixel_count > MAX_PIXELS || pixel_count > (usize::MAX / 16) as u64 {
+            return Err(CanvasError::InvalidParameter(
+                "framebuffer pixel count exceeds maximum supported allocation".to_string(),
+            ));
+        }
         let mut fb = FrameBuf::new(fb_w, fb_h, sf, clear);
         let masks = ClipMasks::build(fb_w, fb_h, sf, &canvas.clip_verts, &canvas.clip_masks);
         let mut glyph_cache = self.glyph_cache.borrow_mut();

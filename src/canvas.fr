@@ -12,7 +12,7 @@ use crate::{
     tess::{PathVertex, tessellate_fill, tessellate_stroke},
 };
 
-/// Analytic GPU SDF quad instance (96 bytes: 6 × `vec4<f32>`).
+/// Analytic GPU SDF quad instance (112 bytes: 7 × `vec4<f32>`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct SdfQuad {
     /// `[x, y, w, h]` in logical pixels (expanded by blur/AA pad when needed).
@@ -44,7 +44,7 @@ impl SdfQuad {
     }
 }
 
-/// Textured image quad instance (64 bytes: 4 × `vec4<f32>`).
+/// Textured image quad instance (80 bytes: 5 × `vec4<f32>`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ImageQuad {
     pub(crate) rect: [f32; 4],

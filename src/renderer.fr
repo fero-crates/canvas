@@ -1318,6 +1318,32 @@ enum RenderOp {
 /// GPU-accelerated 2D canvas renderer supporting analytic SDF shapes, tessellated vector paths,
 /// repeating texture patterns, arbitrary path clipping masks, rounded image sprites, and HiDPI
 /// text in exact painter's order.
+///
+/// # Example
+/// ```fero,no_run
+/// use canvas::prelude::*;
+/// use gpu::{Device, Queue, RenderPass, TextureFormat};
+///
+/// fn draw_hud(
+///     device: &Device,
+///     queue: &Queue,
+///     rpass: &mut RenderPass,
+///     scale_factor: f32,
+/// ) -> CanvasResult<()> {
+///     let mut renderer = CanvasRenderer::new(device, TextureFormat::Rgba8UnormSrgb)?;
+///     let mut ctx = Canvas::new(1280.0, 800.0);
+///     ctx.fill_round_rect(
+///         Rect::new(40.0, 40.0, 320.0, 180.0),
+///         14.0,
+///         Paint::color(Color::hex(0x162038)),
+///     );
+///     ctx.draw_text("GAME TELEMETRY", 60.0, 62.0, 18.0, Color::WHITE);
+///     renderer.prepare(device, queue, &ctx, scale_factor)?;
+///     renderer.render(rpass);
+///     Ok(())
+/// }
+/// # let _ = draw_hud;
+/// ```
 pub struct CanvasRenderer {
     target_is_srgb: bool,
     vp_buf: Buffer,

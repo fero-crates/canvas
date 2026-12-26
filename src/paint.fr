@@ -120,6 +120,7 @@ impl Color {
     }
 
     /// Converts an `image::Color` into a normalized [`Color`].
+    #[cfg(feature = "image")]
     #[inline]
     pub fn from_image_color(c: image::Color) -> Color {
         Color::rgba(c.r, c.g, c.b, c.a)

@@ -1,0 +1,153 @@
+//! Pure-CPU headless chart rendering example for `canvas::SoftwareRenderer`.
+//!
+//! Renders a multi-chart telemetry sheet completely on the CPU with zero GPU or window
+//! dependency, optionally saving a PPM image when an output path is supplied.
+//!
+//! Run with:
+//! ```sh
+//! fero run --example software_chart --no-default-features --features software,font -- chart.ppm
+//! ```
+
+#[cfg(feature = "software")]
+use canvas::{
+    chart::{
+        BarItem, ChartTheme, DonutSlice, LineSeries, bar_chart, donut_chart, line_chart,
+        radar_chart,
+    },
+    prelude::*,
+};
+
+#[cfg(all(feature = "software", feature = "font"))]
+fn init_fonts(renderer: &mut SoftwareRenderer) {
+    let _ = renderer.load_default_fonts();
+}
+
+#[cfg(all(feature = "software", not(feature = "font")))]
+fn init_fonts(_renderer: &mut SoftwareRenderer) {}
+
+#[cfg(feature = "software")]
+fn main() -> CanvasResult<()> {
+    let mut renderer = SoftwareRenderer::new();
+    init_fonts(&mut renderer);
+
+    let mut ctx = Canvas::new(960.0, 600.0);
+    ctx.fill_rect(
+        Rect::new(0.0, 0.0, 960.0, 600.0),
+        Paint::linear_gradient(
+            0.0,
+            0.0,
+            960.0,
+            600.0,
+            Color::hex(0x0B1020),
+            Color::hex(0x131D36),
+        ),
+    );
+
+    let theme = ChartTheme::default();
+    let fps = [58.0, 60.0, 59.0, 62.0, 61.0, 60.0, 64.0, 63.0];
+    let series = [LineSeries::new("FPS", &fps, Color::CYAN)];
+    line_chart(
+        &mut ctx,
+        Rect::new(24.0, 24.0, 540.0, 260.0),
+        &series,
+        &theme,
+    );
+
+    let bars = [
+        BarItem {
+            label: "CPU",
+            value: 42.0,
+            color: Color::CYAN,
+        },
+        BarItem {
+            label: "GPU",
+            value: 76.0,
+            color: Color::MAGENTA,
+        },
+        BarItem {
+            label: "MEM",
+            value: 58.0,
+            color: Color::GOLD,
+        },
+    ];
+    bar_chart(
+        &mut ctx,
+        Rect::new(588.0, 24.0, 348.0, 260.0),
+        &bars,
+        &theme,
+    );
+
+    let slices = [
+        DonutSlice {
+            label: "Render",
+            value: 48.0,
+            color: Color::CYAN,
+        },
+        DonutSlice {
+            label: "Physics",
+            value: 27.0,
+            color: Color::GOLD,
+        },
+        DonutSlice {
+            label: "Audio",
+            value: 15.0,
+            color: Color::GREEN,
+        },
+        DonutSlice {
+            label: "AI",
+            value: 10.0,
+            color: Color::MAGENTA,
+        },
+    ];
+    donut_chart(
+        &mut ctx,
+        Rect::new(24.0, 312.0, 444.0, 264.0),
+        &slices,
+        0.55,
+        &theme,
+    );
+
+    radar_chart(
+        &mut ctx,
+        Rect::new(492.0, 312.0, 444.0, 264.0),
+        &["ATK", "DEF", "SPD", "INT", "VIT"],
+        &[0.88, 0.72, 0.94, 0.65, 0.80],
+        Color::MAGENTA,
+        &theme,
+    );
+
+    let img = renderer.render(&ctx, 1.0)?;
+    let (w, h) = img.dimensions();
+    println!(
+        "Rendered {}x{} chart sheet on CPU ({} bytes RGBA)",
+        w,
+        h,
+        img.as_bytes().len()
+    );
+
+    if let Some(out_path) = std::env::args().nth(1) {
+        let mut ppm = format!("P6\n{} {}\n255\n", w, h).into_bytes();
+        let bytes = img.as_bytes();
+        let mut i = 0usize;
+        while i + 3 < bytes.len() {
+            ppm.push(bytes[i]);
+            ppm.push(bytes[i + 1]);
+            ppm.push(bytes[i + 2]);
+            i += 4;
+        }
+        if let Err(e) = std::fs::write(&out_path, &ppm) {
+            eprintln!("Failed to write {}: {}", out_path, e);
+        } else {
+            println!("Saved {}", out_path);
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(feature = "software"))]
+fn main() {
+    eprintln!(
+        "Enable the `software` feature to run this example: fero run --example software_chart --no-default-features --features software,font"
+    );
+}

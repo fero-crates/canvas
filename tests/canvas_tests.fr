@@ -19,12 +19,6 @@ fn test_color_and_paint_sampling() {
     assert!(approx(hex.b, 0.0, 1e-3));
     assert!(approx(hex.a, 1.0, 1e-3));
 
-    let img_c = image::Color::rgba(0.25, 0.5, 0.75, 1.0);
-    let c = Color::from_image_color(img_c);
-    assert!(approx(c.r, 0.25, 1e-5));
-    assert!(approx(c.g, 0.5, 1e-5));
-    assert!(approx(c.b, 0.75, 1e-5));
-
     let lin = Paint::linear_gradient(0.0, 0.0, 100.0, 0.0, Color::RED, Color::BLUE);
     let mid = lin.sample_at(Vec2::new(50.0, 0.0), 1.0);
     assert!(approx(mid.r, (Color::RED.r + Color::BLUE.r) * 0.5, 1e-3));
@@ -50,6 +44,24 @@ fn test_color_and_paint_sampling() {
     let c_left = conic.sample_at(Vec2::new(10.0, 50.0), 1.0);
     assert!(c_right.r > 0.8 && c_right.b < 0.2);
     assert!(c_left.b > 0.8 && c_left.r < 0.2);
+}
+
+#[cfg(feature = "image")]
+#[test]
+fn test_color_from_image_color() {
+    let img_c = image::Color::rgba(0.25, 0.5, 0.75, 1.0);
+    let c = Color::from_image_color(img_c);
+    assert!(approx(c.r, 0.25, 1e-5));
+    assert!(approx(c.g, 0.5, 1e-5));
+    assert!(approx(c.b, 0.75, 1e-5));
+    assert!(approx(c.a, 1.0, 1e-5));
+}
+
+#[test]
+fn test_error_implements_std_error() {
+    let err = CanvasError::InvalidImage(42);
+    let boxed: Box<dyn std::error::Error> = Box::new(err);
+    assert!(boxed.to_string().contains("42"));
 }
 
 #[test]
@@ -1000,6 +1012,42 @@ fn test_software_renderer_parity() {
 
     renderer.unregister_image(tile_id);
     renderer.unregister_image(sprite_id);
+}
+
+#[cfg(feature = "software")]
+#[test]
+fn test_software_renderer_rejects_invalid_dimensions() {
+    let renderer = SoftwareRenderer::new();
+    let valid = Canvas::new(128.0, 128.0);
+
+    assert!(matches!(
+        renderer.render(&valid, f32::NAN),
+        Err(CanvasError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        renderer.render(&valid, f32::INFINITY),
+        Err(CanvasError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        renderer.render(&valid, 0.0),
+        Err(CanvasError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        renderer.render(&valid, -1.0),
+        Err(CanvasError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        renderer.render(&Canvas::new(f32::INFINITY, 100.0), 1.0),
+        Err(CanvasError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        renderer.render(&Canvas::new(100_000.0, 100.0), 1.0),
+        Err(CanvasError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        renderer.render(&Canvas::new(16_000.0, 16_000.0), 1.0),
+        Err(CanvasError::InvalidParameter(_))
+    ));
 }
 
 #[cfg(feature = "gpu")]

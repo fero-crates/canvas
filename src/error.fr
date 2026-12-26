@@ -1,6 +1,6 @@
 //! Error types returned by 2D canvas rendering and resource upload operations.
 
-use std::fmt;
+use std::{error, fmt};
 
 /// Convenient result alias for fallible canvas operations.
 pub type CanvasResult<T> = Result<T, CanvasError>;
@@ -28,3 +28,5 @@ impl fmt::Display for CanvasError {
         }
     }
 }
+
+impl error::Error for CanvasError {}
