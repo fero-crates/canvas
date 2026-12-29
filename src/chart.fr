@@ -241,7 +241,8 @@ pub fn line_chart(canvas: &mut Canvas, rect: Rect, series: &[LineSeries<'_>], th
     canvas.restore();
 }
 
-/// Draws a vertical rounded bar chart with gridlines and value labels inside `rect`.
+/// Draws a vertical rounded bar chart with gridlines and value labels inside `rect`. Bars for
+/// negative values go down from the line at zero.
 pub fn bar_chart(canvas: &mut Canvas, rect: Rect, bars: &[BarItem<'_>], theme: &ChartTheme) {
     if rect.width < 40.0 || rect.height < 40.0 || bars.is_empty() {
         return;
@@ -259,17 +260,20 @@ pub fn bar_chart(canvas: &mut Canvas, rect: Rect, bars: &[BarItem<'_>], theme: &
     );
 
     let grid_n = theme.grid_lines.max(1);
-    let max_v = if let Some((_, hi)) = theme.y_range {
-        hi.max(0.001)
+    let (min_v, max_v) = if let Some((lo, hi)) = theme.y_range {
+        (lo.min(0.0), hi.max(0.001))
     } else {
-        let mut mv = 0.001f32;
-        for b in bars.iter() {
-            if b.value > mv {
-                mv = b.value;
-            }
+        let mut low = 0.0f32;
+        let mut high = 0.001f32;
+        for b in bars.iter().filter(|b| b.value.is_finite()) {
+            low = low.min(b.value);
+            high = high.max(b.value);
         }
-        nice_ceil(mv * 1.06, grid_n)
+        let low = low * 1.06;
+        (low, low + nice_ceil(high * 1.06 - low, grid_n))
     };
+    let span = max_v - min_v;
+    let zero_y = plot.bottom() + min_v / span * plot.height;
 
     canvas.save();
     canvas.set_text_align(TextAlign::Right);
@@ -284,12 +288,15 @@ pub fn bar_chart(canvas: &mut Canvas, rect: Rect, bars: &[BarItem<'_>], theme: &
         };
         canvas.draw_line(plot.x, y, plot.right(), y, col, 1.0);
         canvas.draw_text(
-            &format_compact(t * max_v),
+            &format_compact(min_v + t * span),
             plot.x - 6.0,
             y,
             theme.label_size,
             theme.label_color,
         );
+    }
+    if min_v < 0.0 {
+        canvas.draw_line(plot.x, zero_y, plot.right(), zero_y, theme.axis_color, 1.0);
     }
 
     let slot_w = plot.width / (bars.len() as f32);
@@ -298,23 +305,33 @@ pub fn bar_chart(canvas: &mut Canvas, rect: Rect, bars: &[BarItem<'_>], theme: &
 
     for (i, b) in bars.iter().enumerate() {
         let cx = plot.x + ((i as f32) + 0.5) * slot_w;
-        let h = ((b.value.max(0.0) / max_v) * plot.height).max(2.0);
-        let brect = Rect::new(cx - bar_w * 0.5, plot.bottom() - h, bar_w, h);
+        if !b.value.is_finite() {
+            continue;
+        }
+        let down = b.value < 0.0;
+        let h = (b.value.abs() / span * plot.height).max(2.0);
+        let top = if down { zero_y } else { zero_y - h };
+        let brect = Rect::new(cx - bar_w * 0.5, top, bar_w, h);
         let paint = Paint::linear_gradient(
             brect.x,
-            brect.y,
+            if down { brect.bottom() } else { brect.y },
             brect.x,
-            brect.bottom(),
+            zero_y,
             b.color,
             b.color.mul_alpha(0.55),
         );
         canvas.fill_round_rect(brect, (bar_w * 0.22).min(6.0), paint);
 
-        canvas.set_text_baseline(TextBaseline::Bottom);
+        let (side, label_y) = if down {
+            (TextBaseline::Top, brect.bottom() + 4.0)
+        } else {
+            (TextBaseline::Bottom, brect.y - 4.0)
+        };
+        canvas.set_text_baseline(side);
         canvas.draw_text(
             &format_compact(b.value),
             cx,
-            brect.y - 4.0,
+            label_y,
             theme.label_size,
             theme.label_color,
         );
