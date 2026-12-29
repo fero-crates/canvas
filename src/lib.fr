@@ -61,6 +61,7 @@ mod path;
 mod renderer;
 #[cfg(feature = "software")]
 mod software;
+mod sweep;
 mod tess;
 #[cfg(all(target_arch = "wasm32", feature = "font"))]
 mod web_font;

@@ -1,0 +1,272 @@
+//! The GPU draws the same picture as the software renderer. Without a GPU nothing is checked,
+//! unless `FERO_GPU_REQUIRE_DEVICE` is set.
+#![cfg(all(feature = "software", feature = "text"))]
+
+use canvas::{
+    Canvas, CanvasRenderer, Color, ColorStop, FillRule, LineJoin, Paint, Path, Rect, RepeatMode,
+    SoftwareRenderer, StrokeStyle,
+};
+use gpu::{
+    Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Device, DeviceDescriptor,
+    Extent3d, Instance, LoadOp, Origin3d, PowerPreference, Queue, RenderPassColorAttachment,
+    RenderPassDescriptor, RequestAdapterOptions, StoreOp, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+};
+use image::{ColorType, Image};
+use math::Vec2;
+
+fn open_device() -> Option<(Device, Queue)> {
+    let options = RequestAdapterOptions {
+        power_preference: PowerPreference::HighPerformance,
+    };
+    match Instance::new(Backends::PRIMARY).request_adapter(&options) {
+        Ok(adapter) => Some(
+            adapter
+                .request_device(&DeviceDescriptor::default())
+                .unwrap(),
+        ),
+        Err(e) => {
+            let required = std::env::var("FERO_GPU_REQUIRE_DEVICE").map_or(false, |v| v == "1");
+            assert!(!required, "no GPU adapter found: {e}");
+            None
+        }
+    }
+}
+
+/// The pixels of `ctx`, on black.
+fn draw(device: &Device, queue: &Queue, gpu: &mut CanvasRenderer, ctx: &Canvas) -> Vec<u8> {
+    let (w, h) = (ctx.width() as u32, ctx.height() as u32);
+    gpu.prepare(device, queue, ctx, 1.0).unwrap();
+    let target = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view = target
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let bpr = (w * 4).next_multiple_of(256);
+    let size = (bpr as u64) * (h as u64);
+    let readback = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(gpu::Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        gpu.render(&mut pass);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+    let raw = readback.read_blocking(device, 0, size).unwrap();
+    raw.chunks(bpr as usize)
+        .flat_map(|row| row[..(w * 4) as usize].to_vec())
+        .collect()
+}
+
+/// How many pixels differ by more than a little, and the first of them.
+fn differences(a: &[u8], b: &[u8], width: usize) -> (usize, String) {
+    let mut count = 0;
+    let mut first = String::new();
+    for (i, (p, q)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+        if p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 6) {
+            if count == 0 {
+                first = format!("({}, {}): {p:?} and {q:?}", i % width, i / width);
+            }
+            count += 1;
+        }
+    }
+    (count, first)
+}
+
+#[test]
+fn the_gpu_agrees_with_the_software_renderer() {
+    let Some((device, queue)) = open_device() else {
+        return;
+    };
+    let mut gpu = CanvasRenderer::new(&device, TextureFormat::Rgba8Unorm).unwrap();
+    let mut soft = SoftwareRenderer::new();
+    let mut data = Vec::new();
+    for i in 0..64u8 {
+        data.extend_from_slice(&[i * 4, 255 - i * 4, (i % 8) * 36, 255]);
+    }
+    let img = Image::from_raw(8, 8, ColorType::Rgba8, data).unwrap();
+    let on_gpu = gpu.register_image(&device, &queue, &img).unwrap();
+    assert_eq!(on_gpu, soft.register_image(&img).unwrap());
+
+    let red = Color::rgb(1.0, 0.1, 0.0);
+    let green = Color::rgb(0.1, 0.9, 0.2);
+    let blue = Color::rgb(0.0, 0.2, 1.0).with_alpha(0.5);
+    let three = || {
+        vec![
+            ColorStop::new(0.1, red),
+            ColorStop::new(0.4, green),
+            ColorStop::new(0.9, blue),
+        ]
+    };
+    let two = || vec![ColorStop::new(0.4, red), ColorStop::new(0.6, blue)];
+    let all = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let middle = Vec2::new(100.0, 100.0);
+    let paints = |stops: Vec<ColorStop>| {
+        [
+            Paint::linear_gradient_stops(
+                Vec2::new(20.0, 0.0),
+                Vec2::new(180.0, 90.0),
+                stops.clone(),
+            ),
+            Paint::RadialGradient {
+                center: middle,
+                radius: 90.0,
+                stops: stops.clone(),
+            },
+            Paint::conic_gradient(100.0, 100.0, 0.7, stops),
+        ]
+    };
+
+    type Scene = (String, Box<dyn Fn(&mut Canvas)>);
+    let mut scenes: Vec<Scene> = Vec::new();
+    for (name, stops) in [("three", three()), ("two", two())] {
+        for (i, paint) in paints(stops).into_iter().enumerate() {
+            let p = paint.clone();
+            scenes.push((
+                format!("gradient {i} with {name} stops"),
+                Box::new(move |ctx| ctx.fill_rect(all, p.clone())),
+            ));
+            scenes.push((
+                format!("the same in a turned circle and a line, {i} {name}"),
+                Box::new(move |ctx| {
+                    ctx.translate(100.0, 100.0);
+                    ctx.rotate(0.5);
+                    ctx.scale(1.0, 0.7);
+                    ctx.translate(-100.0, -100.0);
+                    ctx.fill_circle(100.0, 100.0, 60.0, paint.clone());
+                    ctx.stroke_circle(100.0, 100.0, 90.0, paint.clone(), 12.0);
+                }),
+            ));
+        }
+    }
+    scenes.push((
+        "images and patterns".to_string(),
+        Box::new(move |ctx| {
+            ctx.translate(100.0, 100.0);
+            ctx.rotate(0.6);
+            let uv = Rect::new(0.25, 0.0, 0.5, 1.0);
+            ctx.draw_image_ex(on_gpu, Rect::new(-80.0, -60.0, 70.0, 90.0), uv, blue, 10.0);
+            for (i, mode) in [
+                RepeatMode::Repeat,
+                RepeatMode::RepeatX,
+                RepeatMode::NoRepeat,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y = -60.0 + 40.0 * i as f32;
+                let paint = Paint::pattern_transformed(
+                    on_gpu,
+                    mode,
+                    Vec2::new(20.0, y + 5.0),
+                    Vec2::new(3.0, 3.0),
+                );
+                ctx.fill_rect(Rect::new(10.0, y, 60.0, 35.0), paint);
+            }
+        }),
+    ));
+    scenes.push((
+        "clips and lines".to_string(),
+        Box::new(move |ctx| {
+            let mut circle = Path::new();
+            circle.circle(100.0, 100.0, 80.0);
+            ctx.clip_path(&circle, FillRule::NonZero);
+            ctx.clip_rect(Rect::new(40.0, 30.0, 140.0, 140.0));
+            let mut star = Path::new();
+            for i in 0..5 {
+                let a = i as f32 * 2.0 * std::f32::consts::TAU / 5.0;
+                let (x, y) = (100.0 + a.cos() * 90.0, 100.0 + a.sin() * 90.0);
+                star.line_to(x, y);
+            }
+            star.close();
+            ctx.fill_path_with_rule(&star, Paint::color(green), FillRule::EvenOdd);
+            for join in [LineJoin::Miter, LineJoin::Round] {
+                let style = StrokeStyle::new(9.0).with_join(join);
+                ctx.stroke_path(&star, Paint::color(blue), &style);
+                ctx.rotate(0.1);
+            }
+        }),
+    ));
+
+    for (name, scene) in scenes.iter() {
+        let mut ctx = Canvas::new(200.0, 200.0);
+        ctx.fill_rect(all, Paint::color(Color::BLACK));
+        scene(&mut ctx);
+        let a = draw(&device, &queue, &mut gpu, &ctx);
+        let b = soft.render_with_clear(&ctx, 1.0, Color::BLACK).unwrap();
+        let (count, first) = differences(&a, b.as_bytes(), 200);
+        // Pixels whose middle is on an outline may go to either side.
+        assert!(count <= 10, "{name}: {count} pixels differ, first {first}");
+    }
+}
+
+#[test]
+fn letters_stay_right_when_the_atlas_is_full() {
+    let Some((device, queue)) = open_device() else {
+        return;
+    };
+    let mut gpu = CanvasRenderer::new(&device, TextureFormat::Rgba8Unorm).unwrap();
+    if gpu.load_default_fonts().is_err() {
+        return;
+    }
+    let mut ctx = Canvas::new(800.0, 600.0);
+    // Each size has letters of its own: more than fit into the first atlas.
+    for i in 0..24 {
+        let size = 60.0 + i as f32;
+        let (x, y) = ((i % 2) as f32 * 400.0, (i / 2) as f32 * 50.0);
+        ctx.draw_text("ABCDEFGHMOQW", x, y, size, Color::WHITE);
+    }
+    let first = draw(&device, &queue, &mut gpu, &ctx);
+    let second = draw(&device, &queue, &mut gpu, &ctx);
+    let (count, at) = differences(&first, &second, 800);
+    assert_eq!(count, 0, "{at}");
+
+    // A letter larger than the atlas does not fail the frame.
+    ctx.begin_frame(800.0, 600.0);
+    ctx.draw_text("I", 100.0, -2000.0, 6000.0, Color::WHITE);
+    let pixels = draw(&device, &queue, &mut gpu, &ctx);
+    assert!(pixels.chunks(4).any(|p| p[0] == 255));
+}

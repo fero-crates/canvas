@@ -1,5 +1,5 @@
 //! Cross-platform GPU renderer for [`crate::Canvas`] built on `gpu` (Metal, DX12, Vulkan, WebGPU)
-//! with analytic SDF quads, anti-aliased tessellated paths, rounded image sprites, and HiDPI text.
+//! with analytic SDF quads, tessellated paths, rounded image sprites, and HiDPI text.
 
 use std::collections::HashMap;
 #[cfg(feature = "text")]
@@ -32,7 +32,7 @@ use crate::paint::{TextAlign, TextBaseline};
 use crate::{
     canvas::{Canvas, DrawBatch, LayoutStore, TextCmd},
     error::{CanvasError, CanvasResult},
-    paint::{BlendMode, ImageId},
+    paint::{BlendMode, ColorStop, ImageId, sample_stops},
 };
 
 const SDF_STRIDE: u64 = 112; // 7 * vec4<f32>
@@ -41,6 +41,14 @@ const PATTERN_STRIDE: u64 = 64; // pos(2) + edge(2) + pat_a(4) + pat_b(4) + clip
 const IMAGE_STRIDE: u64 = 80; // 5 * vec4<f32>
 #[cfg(feature = "text")]
 const TEXT_STRIDE: u64 = 80; // 5 * vec4<f32>
+
+/// Colors for each gradient in the ramp texture.
+const RAMP_WIDTH: u32 = 512;
+/// The most rows that every GPU allows in a texture.
+const MAX_RAMPS: usize = 8192;
+/// Letters are drawn from bitmaps of at most this many pixels per em; larger ones are enlarged.
+#[cfg(feature = "text")]
+const MAX_GLYPH_PX: f32 = 1024.0;
 
 // ---------------------------------------------------------------------------
 // Pure WGSL Shaders (100% compatible with Metal MSL, Vulkan SPIR-V, DX12 HLSL)
@@ -83,6 +91,7 @@ struct VsOut {
     @location(4) color1: vec4<f32>,
     @location(5) grad_a: vec4<f32>,
     @location(6) clip: vec4<f32>,
+    @location(7) stops: vec2<f32>,
 };
 
 fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
@@ -153,6 +162,7 @@ fn vs_main(
     out_v.color1 = color1;
     out_v.grad_a = grad_a;
     out_v.clip = clip;
+    out_v.stops = vec2<f32>(grad_b.y, grad_b.z);
     return out_v;
 }
 
@@ -214,7 +224,8 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
         let dx = frag.grad_a.w - gx0;
         let dy = frag.size_gy1.z - gy0;
         let len2 = dx * dx + dy * dy + 0.0001;
-        let t = clamp(((wx - gx0) * dx + (wy - gy0) * dy) / len2, 0.0, 1.0);
+        let along = ((wx - gx0) * dx + (wy - gy0) * dy) / len2;
+        let t = clamp((along - frag.stops.x) * frag.stops.y, 0.0, 1.0);
         col = mix4(frag.color0, frag.color1, t);
     } else if gmode >= 1.5 && gmode < 2.5 {
         let cx = frag.grad_a.y;
@@ -222,7 +233,8 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
         let gr = max(frag.grad_a.w, 0.001);
         let dx = wx - cx;
         let dy = wy - cy;
-        let t = clamp(sqrt(dx * dx + dy * dy) / gr, 0.0, 1.0);
+        let along = sqrt(dx * dx + dy * dy) / gr;
+        let t = clamp((along - frag.stops.x) * frag.stops.y, 0.0, 1.0);
         col = mix4(frag.color0, frag.color1, t);
     } else if gmode >= 2.5 {
         let cx = frag.grad_a.y;
@@ -238,7 +250,8 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
         if t >= 1.0 {
             t = t - 1.0;
         }
-        col = mix4(frag.color0, frag.color1, clamp(t, 0.0, 1.0));
+        t = clamp((t - frag.stops.x) * frag.stops.y, 0.0, 1.0);
+        col = mix4(frag.color0, frag.color1, t);
     }
 
     let a = col.w * cov;
@@ -382,6 +395,24 @@ struct ImageInfo {
     size_inv: vec4<f32>,
 };
 
+fn srgb_to_linear_c(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn to_target_rgb(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if is_srgb > 0.5 {
+        return vec3<f32>(
+            srgb_to_linear_c(rgb.x),
+            srgb_to_linear_c(rgb.y),
+            srgb_to_linear_c(rgb.z),
+        );
+    }
+    return rgb;
+}
+
 @group(0) @binding(0) var<uniform> vp: Viewport;
 @group(0) @binding(1) var pat_tex: texture_2d<f32>;
 @group(0) @binding(2) var pat_smp: sampler;
@@ -425,8 +456,18 @@ fn vs_main(
 fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
     let wx = frag.world_edge.x;
     let wy = frag.world_edge.y;
-    let u = (wx - frag.pat_a.x) * frag.pat_a.z * img_info.size_inv.z;
-    let v = (wy - frag.pat_a.y) * frag.pat_a.w * img_info.size_inv.w;
+    // Codes 0 to 3 are repeat modes, 4 is an image with its own texture coordinates and a tint.
+    let rmode = frag.pat_b.y;
+    var u = frag.pat_a.x * img_info.size_inv.z;
+    var v = frag.pat_a.y * img_info.size_inv.w;
+    var tint = vec3<f32>(1.0, 1.0, 1.0);
+    if rmode >= 3.5 {
+        let half_u = img_info.size_inv.z * 0.5;
+        let half_v = img_info.size_inv.w * 0.5;
+        u = clamp(frag.pat_a.x, half_u, 1.0 - half_u);
+        v = clamp(frag.pat_a.y, half_v, 1.0 - half_v);
+        tint = to_target_rgb(vec3<f32>(frag.pat_a.z, frag.pat_a.w, frag.pat_b.z), vp.flags.x);
+    }
     let texel = textureSample(pat_tex, pat_smp, vec2<f32>(u, v));
     let mask_v = textureSample(clip_mask_tex, clip_smp, vec2<f32>(wx * vp.size_inv.z, wy * vp.size_inv.w)).x;
 
@@ -434,7 +475,6 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let rmode = frag.pat_b.y;
     if rmode > 0.5 && rmode < 1.5 {
         if v < 0.0 || v > 1.0 {
             discard;
@@ -443,7 +483,7 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
         if u < 0.0 || u > 1.0 {
             discard;
         }
-    } else if rmode >= 2.5 {
+    } else if rmode >= 2.5 && rmode < 3.5 {
         if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
             discard;
         }
@@ -459,7 +499,138 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
     if a < 0.003 {
         discard;
     }
-    return vec4<f32>(texel.x * a, texel.y * a, texel.z * a, a);
+    let rgb = texel.xyz * tint;
+    return vec4<f32>(rgb.x * a, rgb.y * a, rgb.z * a, a);
+}
+"#;
+
+/// Shapes filled with a gradient. Each row of the texture holds the colors of one gradient.
+const GRADIENT_WGSL: &str = r#"
+struct Viewport {
+    size_inv: vec4<f32>,
+    flags: vec4<f32>,
+};
+
+struct ImageInfo {
+    size_inv: vec4<f32>,
+};
+
+fn srgb_to_linear_c(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn to_target_rgb(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if is_srgb > 0.5 {
+        return vec3<f32>(
+            srgb_to_linear_c(rgb.x),
+            srgb_to_linear_c(rgb.y),
+            srgb_to_linear_c(rgb.z),
+        );
+    }
+    return rgb;
+}
+
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(0) @binding(1) var ramp_tex: texture_2d<f32>;
+@group(0) @binding(2) var ramp_smp: sampler;
+@group(0) @binding(3) var<uniform> ramp_info: ImageInfo;
+@group(1) @binding(0) var clip_mask_tex: texture_2d<f32>;
+@group(1) @binding(1) var clip_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_edge: vec4<f32>,
+    @location(1) pat_a: vec4<f32>,
+    @location(2) pat_b: vec4<f32>,
+    @location(3) clip: vec4<f32>,
+};
+
+fn fast_atan2(y: f32, x: f32) -> f32 {
+    let ax = abs(x);
+    let ay = abs(y);
+    let mx = max(ax, ay);
+    if mx < 0.00001 {
+        return 0.0;
+    }
+    let z = min(ax, ay) / mx;
+    let z2 = z * z;
+    var a = z * (0.999866 + z2 * (-0.3302995 + z2 * (0.180141 + z2 * (-0.085133 + z2 * 0.0208351))));
+    if ay > ax {
+        a = 1.5707963 - a;
+    }
+    if x < 0.0 {
+        a = 3.1415926 - a;
+    }
+    if y < 0.0 {
+        a = -a;
+    }
+    return a;
+}
+
+fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+@vertex
+fn vs_main(
+    @location(0) p: vec2<f32>,
+    @location(1) edge: vec2<f32>,
+    @location(2) pat_a: vec4<f32>,
+    @location(3) pat_b: vec4<f32>,
+    @location(4) clip: vec4<f32>,
+) -> VsOut {
+    let ndc_x = p.x * vp.size_inv.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - p.y * vp.size_inv.w * 2.0;
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out_v.world_edge = vec4<f32>(p.x, p.y, edge.x, edge.y);
+    out_v.pat_a = pat_a;
+    out_v.pat_b = pat_b;
+    out_v.clip = clip;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let wx = frag.world_edge.x;
+    let wy = frag.world_edge.y;
+    let gx = frag.pat_a.x;
+    let gy = frag.pat_a.y;
+    let mode = frag.pat_a.z;
+    var t = gx;
+    if mode >= 1.5 && mode < 2.5 {
+        t = sqrt(gx * gx + gy * gy);
+    } else if mode >= 2.5 {
+        t = fast_atan2(gy, gx) * 0.15915494;
+        if t < 0.0 {
+            t = t + 1.0;
+        }
+    }
+    let u = (clamp(t, 0.0, 1.0) * (ramp_info.size_inv.x - 1.0) + 0.5) * ramp_info.size_inv.z;
+    let v = (frag.pat_a.w + 0.5) * ramp_info.size_inv.w;
+    let texel = textureSample(ramp_tex, ramp_smp, vec2<f32>(u, v));
+    let mask_v = textureSample(clip_mask_tex, clip_smp, vec2<f32>(wx * vp.size_inv.z, wy * vp.size_inv.w)).x;
+
+    if wx < frag.clip.x || wy < frag.clip.y || wx > frag.clip.z || wy > frag.clip.w {
+        discard;
+    }
+
+    var cov = 1.0;
+    let feather = frag.world_edge.w;
+    if feather > 0.001 {
+        let d = abs(frag.world_edge.z);
+        cov = sstep(1.0, max(1.0 - feather, 0.0), d);
+    }
+    let a = texel.w * frag.pat_b.x * cov * mask_v;
+    if a < 0.003 {
+        discard;
+    }
+    let rgb = to_target_rgb(texel.xyz, vp.flags.x);
+    return vec4<f32>(rgb.x * a, rgb.y * a, rgb.z * a, a);
 }
 "#;
 
@@ -683,6 +854,22 @@ struct TextLayer {
     layout_cache: HashMap<(u32, u32, u32, String), std::sync::Arc<TextLayout>>,
     staging: Vec<u8>,
     total_glyphs: u32,
+    /// State of the atlas at the start of the frame.
+    first_generation: u64,
+    first_size: u32,
+    /// Whether this frame has emptied the atlas already.
+    emptied: bool,
+}
+
+/// The size to draw a letter's bitmap at, and the factor from its pixels to logical ones.
+#[cfg(feature = "text")]
+fn glyph_px(font_size: f32, sf: f32) -> (f32, f32) {
+    let px = font_size * sf;
+    if px > MAX_GLYPH_PX {
+        (MAX_GLYPH_PX, font_size / MAX_GLYPH_PX)
+    } else {
+        (px, 1.0 / sf)
+    }
 }
 
 #[cfg(feature = "text")]
@@ -800,6 +987,9 @@ impl TextLayer {
             layout_cache: HashMap::new(),
             staging: Vec::new(),
             total_glyphs: 0,
+            first_generation: 0,
+            first_size: 0,
+            emptied: false,
         }
     }
 
@@ -825,12 +1015,36 @@ impl TextLayer {
             layout_cache: HashMap::new(),
             staging: Vec::new(),
             total_glyphs: 0,
+            first_generation: 0,
+            first_size: 0,
+            emptied: false,
         }
     }
 
     fn begin_prepare(&mut self) {
         self.staging.clear();
         self.total_glyphs = 0;
+        self.first_generation = self.atlas.generation();
+        self.first_size = self.atlas.size();
+    }
+
+    /// Whether all glyphs since [`TextLayer::begin_prepare`] are still where they were put. When
+    /// the atlas is full it grows or starts again, and what was recorded before that is lost.
+    fn glyphs_stayed(&mut self) -> CanvasResult<bool> {
+        if self.atlas.generation() == self.first_generation {
+            self.emptied = false;
+            return Ok(true);
+        }
+        if self.atlas.size() == self.first_size {
+            if self.emptied {
+                self.emptied = false;
+                return Err(CanvasError::Gpu(
+                    "the letters of one frame do not fit into the glyph atlas".to_string(),
+                ));
+            }
+            self.emptied = true;
+        }
+        Ok(false)
     }
 
     fn measure_text(&self, text: &str, size: f32, font_id: u32) -> Vec2 {
@@ -886,26 +1100,18 @@ impl TextLayer {
         device: &Device,
         queue: &Queue,
         g: &font::PositionedGlyph,
-        sf: f32,
+        px_size: f32,
+        bin: u8,
     ) -> CanvasResult<Option<text::atlas::CachedGlyph>> {
         if g.glyph_id.0 == 0 && !g.ch.is_whitespace() {
-            return Ok(Some(self.get_or_insert_web_glyph(
-                device,
-                queue,
-                g.ch,
-                g.font_size * sf,
-            )?));
+            return Ok(Some(
+                self.get_or_insert_web_glyph(device, queue, g.ch, px_size)?,
+            ));
         }
         let Some(fnt) = self.fonts.get(g.font_id) else {
             return Ok(None);
         };
-        let key = GlyphCacheKey::new(
-            g.font_id,
-            g.glyph_id,
-            g.font_size * sf,
-            g.subpixel_bin,
-            false,
-        );
+        let key = GlyphCacheKey::new(g.font_id, g.glyph_id, px_size, bin, false);
         let c = self
             .atlas
             .get_or_insert(device, queue, fnt, key, 0)
@@ -919,18 +1125,13 @@ impl TextLayer {
         device: &Device,
         queue: &Queue,
         g: &font::PositionedGlyph,
-        sf: f32,
+        px_size: f32,
+        bin: u8,
     ) -> CanvasResult<Option<text::atlas::CachedGlyph>> {
         let Some(fnt) = self.fonts.get(g.font_id) else {
             return Ok(None);
         };
-        let key = GlyphCacheKey::new(
-            g.font_id,
-            g.glyph_id,
-            g.font_size * sf,
-            g.subpixel_bin,
-            false,
-        );
+        let key = GlyphCacheKey::new(g.font_id, g.glyph_id, px_size, bin, false);
         let c = self
             .atlas
             .get_or_insert(device, queue, fnt, key, 0)
@@ -963,7 +1164,7 @@ impl TextLayer {
         let base_y_logical = oy + cmd.size * 0.92;
         let color = cmd.color.to_array();
         let clip = [cmd.clip.x, cmd.clip.y, cmd.clip.right(), cmd.clip.bottom()];
-        let px_size = cmd.size * sf;
+        let (px_size, inv_px) = glyph_px(cmd.size, sf);
 
         let mut pen = 0.0f32;
         for ch in cmd.text.chars() {
@@ -971,12 +1172,12 @@ impl TextLayer {
             if !ch.is_whitespace() && !ch.is_control() {
                 let cached = self.get_or_insert_web_glyph(device, queue, ch, px_size)?;
                 if cached.width > 0 && cached.height > 0 {
-                    let qw = (cached.width as f32) * inv_sf;
-                    let qh = (cached.height as f32) * inv_sf;
+                    let qw = (cached.width as f32) * inv_px;
+                    let qh = (cached.height as f32) * inv_px;
                     let pen_x = ((ox + pen) * sf).floor() * inv_sf;
                     let base_y = (base_y_logical * sf).round() * inv_sf;
-                    let qx = pen_x + (cached.xmin as f32) * inv_sf;
-                    let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * inv_sf;
+                    let qx = pen_x + (cached.xmin as f32) * inv_px;
+                    let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * inv_px;
                     let quad = [
                         qx,
                         qy,
@@ -1031,18 +1232,22 @@ impl TextLayer {
         let inv_sf = 1.0 / sf;
         let (ox, oy, color, clip, skew) = origin_color_clip;
         for g in layout.glyphs().iter() {
-            let Some(cached) = self.lookup_layout_glyph(device, queue, g, sf)? else {
+            let (px_size, inv_px) = glyph_px(g.font_size, sf);
+            // The place on the screen decides by which part of a pixel the letter is moved.
+            let x = (ox + g.x) * sf;
+            let bin = (((x - x.floor()) * 4.0) as u8).min(3);
+            let Some(cached) = self.lookup_layout_glyph(device, queue, g, px_size, bin)? else {
                 continue;
             };
             if cached.width == 0 || cached.height == 0 {
                 continue;
             }
-            let qw = (cached.width as f32) * inv_sf;
-            let qh = (cached.height as f32) * inv_sf;
-            let pen_x = ((ox + g.x) * sf).floor() * inv_sf;
+            let qw = (cached.width as f32) * inv_px;
+            let qh = (cached.height as f32) * inv_px;
+            let pen_x = x.floor() * inv_sf;
             let base_y = ((oy + g.baseline_y) * sf).round() * inv_sf;
-            let qx = pen_x + (cached.xmin as f32) * inv_sf;
-            let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * inv_sf;
+            let qx = pen_x + (cached.xmin as f32) * inv_px;
+            let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * inv_px;
 
             let quad = [
                 qx,
@@ -1190,8 +1395,7 @@ impl TextLayer {
         clip_bg: &BindGroup,
         rebind_pipe: bool,
         rebind_clip: bool,
-        start: u32,
-        count: u32,
+        (start, count): (u32, u32),
     ) {
         if rebind_pipe {
             pass.set_pipeline(&self.pipelines[blend.index()]);
@@ -1219,6 +1423,9 @@ impl TextLayer {
         Ok(TextLayer)
     }
     fn begin_prepare(&mut self) {}
+    fn glyphs_stayed(&mut self) -> CanvasResult<bool> {
+        Ok(true)
+    }
     fn append_batch(
         &mut self,
         _device: &Device,
@@ -1253,8 +1460,7 @@ impl TextLayer {
         _clip_bg: &BindGroup,
         _rebind_pipe: bool,
         _rebind_clip: bool,
-        _start: u32,
-        _count: u32,
+        _range: (u32, u32),
     ) {
     }
 }
@@ -1269,6 +1475,15 @@ struct GpuImage {
     _info_buf: Buffer,
     bind_group: BindGroup,
     pattern_bg: BindGroup,
+}
+
+/// The colors of the gradients of one frame.
+struct RampTexture {
+    texture: Texture,
+    _view: TextureView,
+    _info_buf: Buffer,
+    bind_group: BindGroup,
+    rows: u32,
 }
 
 struct ClipMaskTarget {
@@ -1288,6 +1503,12 @@ enum RenderOp {
         count: u32,
     },
     Path {
+        blend: BlendMode,
+        clip_id: u32,
+        start: u32,
+        count: u32,
+    },
+    Gradient {
         blend: BlendMode,
         clip_id: u32,
         start: u32,
@@ -1369,6 +1590,10 @@ pub struct CanvasRenderer {
     pattern_pipelines: Vec<RenderPipeline>,
     pattern_buf: Buffer,
     pattern_cap: usize,
+    gradient_pipelines: Vec<RenderPipeline>,
+    gradient_buf: Buffer,
+    gradient_cap: usize,
+    ramps: Option<RampTexture>,
     image_bgl: BindGroupLayout,
     image_sampler: Sampler,
     image_pipelines: Vec<RenderPipeline>,
@@ -1698,6 +1923,20 @@ impl CanvasRenderer {
             &pat_vbl,
             target_format,
         )?;
+        let gradient_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("canvas_grad_wgsl"),
+                source: ShaderSource::Wgsl(GRADIENT_WGSL),
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let gradient_pipelines = build_blend_pipelines(
+            device,
+            "canvas_grad_pipe",
+            &pattern_pl,
+            &gradient_shader,
+            &pat_vbl,
+            target_format,
+        )?;
         let pattern_sampler = device
             .create_sampler(&SamplerDescriptor {
                 label: Some("canvas_pat_smp"),
@@ -1805,6 +2044,12 @@ impl CanvasRenderer {
             "canvas_pat_buf",
             (pattern_cap as u64) * PATTERN_STRIDE,
         )?;
+        let gradient_cap = 1024usize;
+        let gradient_buf = create_vertex_buf(
+            device,
+            "canvas_grad_buf",
+            (gradient_cap as u64) * PATTERN_STRIDE,
+        )?;
         let clip_vert_cap = 1024usize;
         let clip_vert_buf = create_vertex_buf(
             device,
@@ -1841,6 +2086,10 @@ impl CanvasRenderer {
             pattern_pipelines,
             pattern_buf,
             pattern_cap,
+            gradient_pipelines,
+            gradient_buf,
+            gradient_cap,
+            ramps: None,
             image_bgl,
             image_sampler,
             image_pipelines,
@@ -1928,21 +2177,7 @@ impl CanvasRenderer {
             })
             .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
 
-        let info_buf = device
-            .create_buffer(&BufferDescriptor {
-                label: Some("canvas_img_info"),
-                size: 16,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
-        let wf = w as f32;
-        let hf = h as f32;
-        let info_vals = [wf, hf, 1.0 / wf, 1.0 / hf];
-        queue
-            .write_buffer(&info_buf, 0, slice_as_bytes(&info_vals))
-            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
-
+        let info_buf = create_image_info(device, queue, w, h)?;
         let pattern_bg = device
             .create_bind_group(&BindGroupDescriptor {
                 label: Some("canvas_pat_bg"),
@@ -2110,6 +2345,10 @@ impl CanvasRenderer {
             self.white_clip_init = true;
         }
 
+        // A frame with many clips does not keep their memory for ever.
+        if self.clip_masks.len() > canvas.clip_masks.len() * 2 + 8 {
+            self.clip_masks.truncate(canvas.clip_masks.len() + 4);
+        }
         if !canvas.clip_masks.is_empty() {
             let sf = scale_factor.max(1.0);
             let mw = ((vw * sf).round() as u32).max(1);
@@ -2205,6 +2444,26 @@ impl CanvasRenderer {
                 .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
         }
 
+        if !canvas.gradient_verts.is_empty() {
+            self.write_ramps(device, queue, &canvas.gradients)?;
+            if canvas.gradient_verts.len() > self.gradient_cap {
+                self.gradient_cap = canvas.gradient_verts.len().next_power_of_two();
+                self.gradient_buf = create_vertex_buf(
+                    device,
+                    "canvas_grad_buf",
+                    (self.gradient_cap as u64) * PATTERN_STRIDE,
+                )?;
+            }
+            let mut bytes =
+                Vec::with_capacity(canvas.gradient_verts.len() * (PATTERN_STRIDE as usize));
+            for v in canvas.gradient_verts.iter() {
+                v.write_bytes(&mut bytes);
+            }
+            queue
+                .write_buffer(&self.gradient_buf, 0, &bytes)
+                .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        }
+
         if !canvas.sdf_quads.is_empty() {
             if canvas.sdf_quads.len() > self.sdf_cap {
                 self.sdf_cap = canvas.sdf_quads.len().next_power_of_two();
@@ -2259,6 +2518,22 @@ impl CanvasRenderer {
                 .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
         }
 
+        self.record_ops(device, queue, canvas, scale_factor)?;
+        while !self.text.glyphs_stayed()? {
+            self.record_ops(device, queue, canvas, scale_factor)?;
+        }
+        self.text.finish_prepare(device, queue, &self.vp_buf)?;
+        Ok(())
+    }
+
+    /// Fills `ops` and the glyphs of the frame.
+    fn record_ops(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        canvas: &Canvas,
+        scale_factor: f32,
+    ) -> CanvasResult<()> {
         self.ops.clear();
         self.text.begin_prepare();
 
@@ -2284,6 +2559,19 @@ impl CanvasRenderer {
                     count,
                 } => {
                     self.ops.push(RenderOp::Path {
+                        blend,
+                        clip_id,
+                        start,
+                        count,
+                    });
+                }
+                DrawBatch::Gradient {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    self.ops.push(RenderOp::Gradient {
                         blend,
                         clip_id,
                         start,
@@ -2373,9 +2661,121 @@ impl CanvasRenderer {
                 }
             }
         }
-
-        self.text.finish_prepare(device, queue, &self.vp_buf)?;
         Ok(())
+    }
+
+    /// Writes the colors of the frame's gradients into the ramp texture.
+    fn write_ramps(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        gradients: &[Vec<ColorStop>],
+    ) -> CanvasResult<()> {
+        if gradients.len() > MAX_RAMPS {
+            return Err(CanvasError::InvalidParameter(
+                format!(
+                "{} different gradients in one frame, at most {} are possible",
+                gradients.len(),
+                MAX_RAMPS
+            ),
+            ));
+        }
+        let ramps = match self.ramps.take() {
+            Some(old) if old.rows as usize >= gradients.len() => old,
+            _ => self.create_ramps(device, queue, gradients.len())?,
+        };
+        let mut pixels = Vec::with_capacity(gradients.len() * (RAMP_WIDTH as usize) * 4);
+        for stops in gradients.iter() {
+            for i in 0..RAMP_WIDTH {
+                let c = sample_stops(stops, (i as f32) / ((RAMP_WIDTH - 1) as f32));
+                for v in [c.r, c.g, c.b, c.a] {
+                    pixels.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                }
+            }
+        }
+        let height = gradients.len() as u32;
+        queue
+            .write_texture(
+                TexelCopyTextureInfo {
+                    texture: &ramps.texture,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                &pixels,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(RAMP_WIDTH * 4),
+                    rows_per_image: Some(height),
+                },
+                Extent3d::d2(RAMP_WIDTH, height),
+            )
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        self.ramps = Some(ramps);
+        Ok(())
+    }
+
+    fn create_ramps(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        needed: usize,
+    ) -> CanvasResult<RampTexture> {
+        let rows = needed.next_power_of_two().clamp(16, MAX_RAMPS) as u32;
+        let texture = device
+            .create_texture(&TextureDescriptor {
+                label: Some("canvas_ramps"),
+                size: Extent3d::d2(RAMP_WIDTH, rows),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let view = texture
+            .create_view(&TextureViewDescriptor::default())
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        let info_buf = create_image_info(device, queue, RAMP_WIDTH, rows)?;
+        let bind_group = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("canvas_ramp_bg"),
+                layout: &self.pattern_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: &self.vp_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(&self.image_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Buffer {
+                            buffer: &info_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        Ok(RampTexture {
+            texture,
+            _view: view,
+            _info_buf: info_buf,
+            bind_group,
+            rows,
+        })
     }
 
     fn clip_bg(&self, clip_id: u32) -> &BindGroup {
@@ -2447,6 +2847,30 @@ impl CanvasRenderer {
                     last_clip = clip_id;
                     last_img = u32::MAX;
                 }
+                RenderOp::Gradient {
+                    blend,
+                    clip_id,
+                    start,
+                    count,
+                } => {
+                    if let Some(ramps) = &self.ramps {
+                        let b = blend.index();
+                        let same_pipe = last_fam == 5 && last_blend == b;
+                        if !same_pipe {
+                            pass.set_pipeline(&self.gradient_pipelines[b]);
+                            pass.set_vertex_buffer(0, &self.gradient_buf, 0);
+                            pass.set_bind_group(0, &ramps.bind_group);
+                        }
+                        if !same_pipe || last_clip != clip_id {
+                            pass.set_bind_group(1, self.clip_bg(clip_id));
+                        }
+                        pass.draw(count, 1, start, 0);
+                        last_fam = 5;
+                        last_blend = b;
+                        last_clip = clip_id;
+                        last_img = u32::MAX;
+                    }
+                }
                 RenderOp::Pattern {
                     blend,
                     clip_id,
@@ -2516,8 +2940,7 @@ impl CanvasRenderer {
                         self.clip_bg(clip_id),
                         rebind_pipe,
                         rebind_clip,
-                        start,
-                        count,
+                        (start, count),
                     );
                     last_fam = 4;
                     last_blend = b;
@@ -2527,6 +2950,24 @@ impl CanvasRenderer {
             }
         }
     }
+}
+
+/// The uniform buffer with a texture's size and its reciprocal.
+fn create_image_info(device: &Device, queue: &Queue, w: u32, h: u32) -> CanvasResult<Buffer> {
+    let info_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("canvas_img_info"),
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+    let (w, h) = (w as f32, h as f32);
+    let values = [w, h, 1.0 / w, 1.0 / h];
+    queue
+        .write_buffer(&info_buf, 0, slice_as_bytes(&values))
+        .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+    Ok(info_buf)
 }
 
 fn create_clip_mask_target(

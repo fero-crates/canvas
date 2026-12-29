@@ -3,6 +3,8 @@
 
 use math::{Vec2, Vec4};
 
+use crate::path::all_finite;
+
 /// Normalized RGBA color (`0.0..=1.0` per channel) for 2D vector fills, strokes, and text.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Color {
@@ -419,49 +421,69 @@ impl Paint {
         base.mul_alpha(global_alpha)
     }
 
-    /// Extracts endpoints `(color0, color1, grad_mode, p0, p1_or_r)` for the fast GPU SDF shader.
-    pub(crate) fn to_sdf_params(&self, global_alpha: f32) -> (Color, Color, f32, Vec2, Vec2) {
-        match self {
-            Paint::Solid(c) => {
-                let col = c.mul_alpha(global_alpha);
-                (col, col, 0.0, Vec2::ZERO, Vec2::ZERO)
+    /// The colors at both ends of a gradient with at most two stops for the fast GPU SDF shader.
+    pub(crate) fn to_sdf_params(&self, global_alpha: f32) -> SdfPaint {
+        let flat = |c: Color| {
+            let color = c.mul_alpha(global_alpha);
+            SdfPaint {
+                color0: color,
+                color1: color,
+                grad_mode: 0.0,
+                p0: Vec2::ZERO,
+                p1: Vec2::ZERO,
+                offset: 0.0,
+                inv_span: 1.0,
             }
-            Paint::LinearGradient { start, end, stops } => {
-                let c0 = sample_stops(stops, 0.0).mul_alpha(global_alpha);
-                let c1 = sample_stops(stops, 1.0).mul_alpha(global_alpha);
-                (c0, c1, 1.0, *start, *end)
-            }
+        };
+        let (stops, grad_mode, p0, p1) = match self {
+            Paint::Solid(c) => return flat(*c),
+            Paint::Pattern { .. } => return flat(Color::WHITE),
+            Paint::LinearGradient { start, end, stops } => (stops, 1.0, *start, *end),
             Paint::RadialGradient {
                 center,
                 radius,
                 stops,
-            } => {
-                let c0 = sample_stops(stops, 0.0).mul_alpha(global_alpha);
-                let c1 = sample_stops(stops, 1.0).mul_alpha(global_alpha);
-                (c0, c1, 2.0, *center, Vec2::new(*radius, 0.0))
-            }
+            } => (stops, 2.0, *center, Vec2::new(*radius, 0.0)),
             Paint::ConicGradient {
                 center,
                 start_angle,
                 stops,
             } => {
-                let c0 = sample_stops(stops, 0.0).mul_alpha(global_alpha);
-                let c1 = sample_stops(stops, 1.0).mul_alpha(global_alpha);
                 let mut sa = *start_angle % std::f32::consts::TAU;
                 if sa < 0.0 {
                     sa += std::f32::consts::TAU;
                 }
-                (c0, c1, 3.0, *center, Vec2::new(sa, 0.0))
+                (stops, 3.0, *center, Vec2::new(sa, 0.0))
             }
-            Paint::Pattern { .. } => {
-                let col = Color::WHITE.mul_alpha(global_alpha);
-                (col, col, 0.0, Vec2::ZERO, Vec2::ZERO)
-            }
+        };
+        let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+            return flat(Color::WHITE);
+        };
+        SdfPaint {
+            color0: first.color.mul_alpha(global_alpha),
+            color1: last.color.mul_alpha(global_alpha),
+            grad_mode,
+            p0,
+            p1,
+            offset: first.offset,
+            inv_span: 1.0 / (last.offset - first.offset).max(1e-5),
         }
     }
 }
 
-fn sample_stops(stops: &[ColorStop], t: f32) -> Color {
+/// See [`Paint::to_sdf_params`]. The color at `t` is that at `(t - offset) * inv_span` between
+/// the two.
+pub(crate) struct SdfPaint {
+    pub(crate) color0: Color,
+    pub(crate) color1: Color,
+    pub(crate) grad_mode: f32,
+    pub(crate) p0: Vec2,
+    pub(crate) p1: Vec2,
+    pub(crate) offset: f32,
+    pub(crate) inv_span: f32,
+}
+
+pub(crate) fn sample_stops(stops: &[ColorStop], t: f32) -> Color {
     if stops.is_empty() {
         return Color::WHITE;
     }
@@ -665,6 +687,11 @@ impl Rect {
         }
     }
 
+    pub(crate) fn is_finite(&self) -> bool {
+        all_finite(&[self.x, self.y, self.width, self.height])
+            && all_finite(&[self.right(), self.bottom()])
+    }
+
     /// Returns `true` if `p` lies within this rectangle.
     #[inline]
     pub fn contains(&self, p: Vec2) -> bool {
@@ -769,6 +796,27 @@ impl Transform2D {
             self.a * p.x + self.c * p.y + self.tx,
             self.b * p.x + self.d * p.y + self.ty,
         )
+    }
+
+    /// The transform back; `None` if this one makes everything flat.
+    pub(crate) fn inverse(&self) -> Option<Transform2D> {
+        let det = self.a * self.d - self.b * self.c;
+        if !det.is_normal() {
+            return None;
+        }
+        let (a, b, c, d) = (self.d / det, -self.b / det, -self.c / det, self.a / det);
+        Some(Transform2D {
+            a,
+            b,
+            c,
+            d,
+            tx: -(a * self.tx + c * self.ty),
+            ty: -(b * self.tx + d * self.ty),
+        })
+    }
+
+    pub(crate) fn is_finite(&self) -> bool {
+        all_finite(&[self.a, self.b, self.c, self.d, self.tx, self.ty])
     }
 
     /// Returns `true` if this transform is pure axis-aligned translation + positive scale

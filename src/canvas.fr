@@ -5,10 +5,10 @@ use math::{Vec2, slice_as_bytes};
 
 use crate::{
     paint::{
-        BlendMode, Color, FillRule, ImageId, LineCap, LineJoin, Paint, Rect, RepeatMode,
+        BlendMode, Color, ColorStop, FillRule, ImageId, LineCap, LineJoin, Paint, Rect,
         ShadowStyle, StrokeStyle, TextAlign, TextBaseline, Transform2D,
     },
-    path::{Path, Subpath},
+    path::{Path, Subpath, all_finite},
     tess::{PathVertex, tessellate_fill, tessellate_stroke},
 };
 
@@ -24,10 +24,10 @@ pub(crate) struct SdfQuad {
     pub(crate) color0: [f32; 4],
     /// Gradient end RGBA color.
     pub(crate) color1: [f32; 4],
-    /// `[grad_mode (0=solid,1=linear,2=radial), x0, y0, x1_or_radius]`.
+    /// `[grad_mode (0=solid,1=linear,2=radial,3=conic), x0, y0, x1_or_radius_or_angle]`.
     pub(crate) grad_a: [f32; 4],
-    /// `[y1, clip_x0, clip_y0, clip_x1]` + `clip_y1` packed via `clip_rect`?
-    /// Keep clip clean as a dedicated vec4 (`clip`) and pack `grad_mode` into `params[3]`!
+    /// `[y1, offset, inv_span, 0.0]`: the first stop is at `offset`, the second `1.0 / inv_span`
+    /// after it.
     pub(crate) grad_b: [f32; 4],
     pub(crate) clip: [f32; 4],
 }
@@ -117,14 +117,19 @@ impl LayoutStore {
     fn clear(&mut self) {}
 }
 
-/// Textured pattern vector vertex (64 bytes: 4 × `vec4<f32>`).
+/// `PatternVertex::pat_b[1]` of an image, next to the codes of [`crate::RepeatMode`].
+pub(crate) const IMAGE_CODE: f32 = 4.0;
+
+/// Vertex of a shape that is colored for each pixel (64 bytes: 4 × `vec4<f32>`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct PatternVertex {
     pub(crate) pos: [f32; 2],
     pub(crate) edge: [f32; 2],
-    /// `[offset_x, offset_y, inv_scale_x, inv_scale_y]`.
+    /// Pattern: `[x, y]` in texels. Image: `[u, v, tint_r, tint_g]`. Gradient: `[x, y, mode,
+    /// row]`, where `x` (mode 1), the length of `(x, y)` (mode 2) or its angle (mode 3) says how
+    /// far along, and `row` is an index into `Canvas::gradients`.
     pub(crate) pat_a: [f32; 4],
-    /// `[global_alpha, repeat_code, 0.0, 0.0]`.
+    /// `[alpha, repeat_code or IMAGE_CODE, tint_b, 0.0]`.
     pub(crate) pat_b: [f32; 4],
     pub(crate) clip: [f32; 4],
 }
@@ -159,6 +164,12 @@ pub(crate) enum DrawBatch {
         count: u32,
     },
     Path {
+        blend: BlendMode,
+        clip_id: u32,
+        start: u32,
+        count: u32,
+    },
+    Gradient {
         blend: BlendMode,
         clip_id: u32,
         start: u32,
@@ -243,6 +254,8 @@ pub struct Canvas {
     path: Path,
     pub(crate) sdf_quads: Vec<SdfQuad>,
     pub(crate) path_verts: Vec<PathVertex>,
+    pub(crate) gradient_verts: Vec<PatternVertex>,
+    pub(crate) gradients: Vec<Vec<ColorStop>>,
     pub(crate) pattern_verts: Vec<PatternVertex>,
     pub(crate) image_quads: Vec<ImageQuad>,
     pub(crate) text_cmds: Vec<TextCmd>,
@@ -265,6 +278,8 @@ impl Canvas {
             path: Path::new(),
             sdf_quads: Vec::new(),
             path_verts: Vec::new(),
+            gradient_verts: Vec::new(),
+            gradients: Vec::new(),
             pattern_verts: Vec::new(),
             image_quads: Vec::new(),
             text_cmds: Vec::new(),
@@ -284,6 +299,8 @@ impl Canvas {
         self.path.clear();
         self.sdf_quads.clear();
         self.path_verts.clear();
+        self.gradient_verts.clear();
+        self.gradients.clear();
         self.pattern_verts.clear();
         self.image_quads.clear();
         self.text_cmds.clear();
@@ -320,7 +337,7 @@ impl Canvas {
     /// Returns the total number of tessellated vector vertices queued in this frame.
     #[inline]
     pub fn path_vertex_count(&self) -> usize {
-        self.path_verts.len()
+        self.path_verts.len() + self.gradient_verts.len()
     }
 
     // -----------------------------------------------------------------------
@@ -341,17 +358,17 @@ impl Canvas {
 
     /// Translates the current coordinate origin by `(dx, dy)`.
     pub fn translate(&mut self, dx: f32, dy: f32) {
-        self.state.transform = self.state.transform.mul(Transform2D::translation(dx, dy));
+        self.set_transform(self.state.transform.mul(Transform2D::translation(dx, dy)));
     }
 
     /// Rotates the current coordinate space clockwise by `radians`.
     pub fn rotate(&mut self, radians: f32) {
-        self.state.transform = self.state.transform.mul(Transform2D::rotation(radians));
+        self.set_transform(self.state.transform.mul(Transform2D::rotation(radians)));
     }
 
     /// Scales the current coordinate space by `(sx, sy)`.
     pub fn scale(&mut self, sx: f32, sy: f32) {
-        self.state.transform = self.state.transform.mul(Transform2D::scaling(sx, sy));
+        self.set_transform(self.state.transform.mul(Transform2D::scaling(sx, sy)));
     }
 
     /// Resets the active transformation matrix to identity.
@@ -359,25 +376,27 @@ impl Canvas {
         self.state.transform = Transform2D::IDENTITY;
     }
 
-    /// Sets the active 2D affine transformation directly.
+    /// Sets the active 2D affine transformation directly. One with a number that is NaN or
+    /// infinite is ignored, here and in [`Canvas::translate`], [`Canvas::rotate`] and
+    /// [`Canvas::scale`].
     pub fn set_transform(&mut self, transform: Transform2D) {
-        self.state.transform = transform;
+        if transform.is_finite() {
+            self.state.transform = transform;
+        }
     }
 
-    /// Intersects the active clip rectangle with `rect` (transformed by the current transform).
+    /// Intersects the active clip region with `rect` (transformed by the current transform).
     pub fn clip_rect(&mut self, rect: Rect) {
-        let p0 = self
-            .state
-            .transform
-            .transform_point(Vec2::new(rect.x, rect.y));
-        let p1 = self
-            .state
-            .transform
-            .transform_point(Vec2::new(rect.right(), rect.bottom()));
-        let x0 = p0.x.min(p1.x);
-        let y0 = p0.y.min(p1.y);
-        let mapped = Rect::new(x0, y0, (p0.x - p1.x).abs(), (p0.y - p1.y).abs());
-        self.state.clip = self.state.clip.intersect(mapped);
+        if !rect.is_finite() {
+            return;
+        }
+        if self.state.transform.is_axis_aligned() {
+            self.state.clip = self.state.clip.intersect(self.map_axis_rect(rect));
+        } else {
+            let mut path = Path::new();
+            path.rect(rect);
+            self.clip_path(&path, FillRule::NonZero);
+        }
     }
 
     /// Intersects the active clip region with the current implicit path using the active
@@ -394,12 +413,18 @@ impl Canvas {
     /// Intersects the active clip region with an arbitrary reusable [`Path`] using `rule`.
     pub fn clip_path(&mut self, path: &Path, rule: FillRule) {
         let subpaths = path.flatten(&self.state.transform, 0.35);
+        // Nothing outside of the path's bounds is drawn, so a rectangle needs no mask at all.
+        if let Some(bounds) = bounds_of(&subpaths) {
+            self.state.clip = self.state.clip.intersect(bounds);
+            if is_axis_rect(&subpaths) {
+                return;
+            }
+        }
         let vert_start = self.clip_verts.len() as u32;
         tessellate_fill(
             &subpaths,
             rule,
-            &Paint::Solid(Color::WHITE),
-            1.0,
+            Color::WHITE.to_array(),
             self.state.clip,
             &mut self.clip_verts,
         );
@@ -663,35 +688,43 @@ impl Canvas {
         self.fill_round_rect(rect, 0.0, paint);
     }
 
-    /// Strokes a rectangle with the given `paint` and `width`.
+    /// Strokes a rectangle with the given `paint` and `width`. The line lies inside of `rect`; for
+    /// one in the middle of the edges, as HTML5's `strokeRect` draws it, use
+    /// [`Canvas::stroke_path`] with [`Path::rect`].
     pub fn stroke_rect(&mut self, rect: Rect, paint: Paint, width: f32) {
         self.stroke_round_rect(rect, 0.0, paint, width);
     }
 
     /// Fills a rounded rectangle (uses the analytic GPU SDF fast path when axis-aligned).
     pub fn fill_round_rect(&mut self, rect: Rect, radius: f32, paint: Paint) {
-        if rect.width <= 0.0 || rect.height <= 0.0 {
+        if !rect.is_finite() || rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
         if self.can_use_sdf(&paint) {
             self.emit_rect_shadow(rect, radius);
             let mapped = self.map_axis_rect(rect);
-            let scale = self.state.transform.approx_scale();
-            let r = (radius * scale)
-                .max(0.0)
-                .min(mapped.width * 0.5)
-                .min(mapped.height * 0.5);
+            let r = self.map_radius(radius, mapped);
             self.push_sdf(mapped, [r, 0.0, 0.0, 0.0], &paint);
         } else {
             let mut p = Path::new();
             p.round_rect(rect, radius);
-            self.fill_path(&p, paint);
+            if self.state.transform.is_axis_aligned() {
+                self.emit_rect_shadow(rect, radius);
+                let subpaths = p.flatten(&self.state.transform, 0.35);
+                self.fill_subpaths(&subpaths, &paint, FillRule::NonZero);
+            } else {
+                self.fill_path_with_rule(&p, paint, FillRule::NonZero);
+            }
         }
     }
 
     /// Strokes a rounded rectangle border (uses the analytic GPU SDF fast path when axis-aligned).
+    /// The line lies inside of `rect`.
     pub fn stroke_round_rect(&mut self, rect: Rect, radius: f32, paint: Paint, width: f32) {
-        if rect.width <= 0.0 || rect.height <= 0.0 || width <= 0.0 {
+        if !rect.is_finite() || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        if width <= 0.0 || !width.is_finite() {
             return;
         }
         if self.can_use_sdf(&paint) {
@@ -706,39 +739,46 @@ impl Canvas {
                 let mapped = self.map_axis_rect(srect);
                 let scale = self.state.transform.approx_scale();
                 let sw = ((width + sh.blur * 0.5) * scale).max(0.5);
-                let r = (radius * scale)
-                    .max(0.0)
-                    .min(mapped.width * 0.5)
-                    .min(mapped.height * 0.5);
+                let r = self.map_radius(radius, mapped);
                 self.push_sdf(mapped, [r, sw, 0.0, 1.0], &Paint::Solid(sh.color));
             }
             let mapped = self.map_axis_rect(rect);
             let scale = self.state.transform.approx_scale();
             let sw = (width * scale).max(0.5);
-            let r = (radius * scale)
-                .max(0.0)
-                .min(mapped.width * 0.5)
-                .min(mapped.height * 0.5);
+            let r = self.map_radius(radius, mapped);
             self.push_sdf(mapped, [r, sw, 0.0, 1.0], &paint);
         } else {
+            if width * 2.0 >= rect.width.min(rect.height) {
+                self.fill_round_rect(rect, radius, paint);
+                return;
+            }
+            // The middle of the line, so that all of it is inside.
             let mut p = Path::new();
-            p.round_rect(rect, radius);
+            p.round_rect(rect.inset(width * 0.5), radius - width * 0.5);
             self.stroke_path(&p, paint, &StrokeStyle::new(width));
         }
     }
 
     /// Draws a soft analytic Gaussian-like drop shadow behind a rounded rectangle.
     pub fn draw_shadow(&mut self, rect: Rect, radius: f32, blur: f32, color: Color) {
-        if rect.width <= 0.0 || rect.height <= 0.0 || blur <= 0.0 {
+        if !rect.is_finite() || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        if blur <= 0.0 || !blur.is_finite() {
+            return;
+        }
+        if !self.state.transform.is_axis_aligned() {
+            let mut p = Path::new();
+            p.round_rect(rect, radius);
+            let subpaths = p.flatten(&self.state.transform, 0.35);
+            let shadow = ShadowStyle::new(color, 0.0, 0.0, blur);
+            self.emit_fill_path_shadow(&subpaths, FillRule::NonZero, shadow);
             return;
         }
         let mapped = self.map_axis_rect(rect);
         let scale = self.state.transform.approx_scale();
         let b = (blur * scale).max(1.0);
-        let r = (radius * scale)
-            .max(0.0)
-            .min(mapped.width * 0.5)
-            .min(mapped.height * 0.5);
+        let r = self.map_radius(radius, mapped);
         // Expand quad bounds to accommodate the soft falloff halo
         let expanded = Rect::new(
             mapped.x - b * 1.5,
@@ -755,18 +795,11 @@ impl Canvas {
         if r <= 0.0 {
             return;
         }
-        // Multi-stop conic gradient uses a smooth angular triangle fan radiating from `center`
-        if let Paint::ConicGradient { stops, .. } = &paint {
-            if stops.len() > 2 {
-                self.emit_rect_shadow(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r);
-                self.fill_conic_circle_fan(cx, cy, r, &paint);
-                return;
-            }
-        }
         self.fill_round_rect(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, paint);
     }
 
-    /// Strokes a smooth anti-aliased circle outline centered at `(cx, cy)` with `radius`.
+    /// Strokes a smooth anti-aliased circle outline centered at `(cx, cy)` with `radius`. The line
+    /// lies inside of the circle.
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, paint: Paint, width: f32) {
         let r = radius.abs();
         if r <= 0.0 || width <= 0.0 {
@@ -794,84 +827,164 @@ impl Canvas {
     pub fn fill_path_with_rule(&mut self, path: &Path, paint: Paint, rule: FillRule) {
         let subpaths = path.flatten(&self.state.transform, 0.35);
         if self.state.shadow.is_enabled() {
-            self.emit_fill_path_shadow(&subpaths, rule);
+            self.emit_fill_path_shadow(&subpaths, rule, self.state.shadow);
         }
-        let mapped_paint = self.transform_paint(&paint);
-        if let Paint::Pattern {
-            image,
-            repeat,
-            offset,
-            scale,
-        } = mapped_paint
-        {
-            let mut tmp: Vec<PathVertex> = Vec::new();
-            tessellate_fill(
-                &subpaths,
-                rule,
-                &Paint::Solid(Color::WHITE),
-                self.state.global_alpha,
-                self.state.clip,
-                &mut tmp,
-            );
-            self.push_pattern_verts(&tmp, image, repeat, offset, scale);
-            return;
-        }
-        let start = self.path_verts.len() as u32;
-        tessellate_fill(
-            &subpaths,
-            rule,
-            &mapped_paint,
-            self.state.global_alpha,
-            self.state.clip,
-            &mut self.path_verts,
-        );
-        let added = (self.path_verts.len() as u32) - start;
-        if added > 0 {
-            self.record_path_batch(start, added);
-        }
+        self.fill_subpaths(&subpaths, &paint, rule);
+    }
+
+    fn fill_subpaths(&mut self, subpaths: &[Subpath], paint: &Paint, rule: FillRule) {
+        let clip = self.state.clip;
+        self.paint_shape(paint, |color, out| {
+            tessellate_fill(subpaths, rule, color, clip, out);
+        });
     }
 
     /// Strokes an explicit reusable [`Path`] with `paint` and `style`.
+    ///
+    /// With a color that is not opaque, places where the line crosses itself are painted twice.
     pub fn stroke_path(&mut self, path: &Path, paint: Paint, style: &StrokeStyle) {
         let subpaths = path.flatten(&self.state.transform, 0.35);
         let scale = self.state.transform.approx_scale();
         if self.state.shadow.is_enabled() {
             self.emit_stroke_path_shadow(&subpaths, style, scale);
         }
-        let mapped_paint = self.transform_paint(&paint);
-        if let Paint::Pattern {
-            image,
-            repeat,
-            offset,
-            scale: pat_scale,
-        } = mapped_paint
-        {
-            let mut tmp: Vec<PathVertex> = Vec::new();
-            tessellate_stroke(
-                &subpaths,
-                style,
-                scale,
-                &Paint::Solid(Color::WHITE),
-                self.state.global_alpha,
-                self.state.clip,
-                &mut tmp,
-            );
-            self.push_pattern_verts(&tmp, image, repeat, offset, pat_scale);
+        let clip = self.state.clip;
+        self.paint_shape(&paint, |color, out| {
+            tessellate_stroke(&subpaths, style, scale, color, clip, out);
+        });
+    }
+
+    /// Records what `shape` makes, with the color it is given or colored by `paint` for each
+    /// pixel.
+    fn paint_shape(&mut self, paint: &Paint, shape: impl FnOnce([f32; 4], &mut Vec<PathVertex>)) {
+        if let Paint::Solid(color) = paint {
+            let start = self.path_verts.len() as u32;
+            let color = color.mul_alpha(self.state.global_alpha).to_array();
+            shape(color, &mut self.path_verts);
+            let added = (self.path_verts.len() as u32) - start;
+            if added > 0 {
+                self.record_path_batch(start, added);
+            }
             return;
         }
-        let start = self.path_verts.len() as u32;
-        tessellate_stroke(
-            &subpaths,
-            style,
-            scale,
-            &mapped_paint,
-            self.state.global_alpha,
-            self.state.clip,
-            &mut self.path_verts,
-        );
-        let added = (self.path_verts.len() as u32) - start;
-        if added > 0 {
-            self.record_path_batch(start, added);
+        // Positions go back to the coordinates the paint was given in.
+        let Some(back) = self.state.transform.inverse() else {
+            return;
+        };
+        let mut verts: Vec<PathVertex> = Vec::new();
+        shape(Color::WHITE.to_array(), &mut verts);
+        if verts.is_empty() {
+            return;
+        }
+        let alpha = self.state.global_alpha;
+        let local = |pos: [f32; 2]| back.transform_point(Vec2::new(pos[0], pos[1]));
+        match paint {
+            Paint::Solid(_) => {}
+            Paint::Pattern {
+                image,
+                repeat,
+                offset,
+                scale,
+            } => {
+                let (sx, sy) = (scale.x.max(1e-4), scale.y.max(1e-4));
+                let code = repeat.shader_code();
+                let start = self.pattern_verts.len() as u32;
+                for v in verts.iter() {
+                    let p = local(v.pos);
+                    self.pattern_verts.push(PatternVertex {
+                        pos: v.pos,
+                        edge: v.edge,
+                        pat_a: [(p.x - offset.x) / sx, (p.y - offset.y) / sy, 0.0, 0.0],
+                        pat_b: [alpha, code, 0.0, 0.0],
+                        clip: v.clip,
+                    });
+                }
+                self.record_pattern_batch(*image, start);
+            }
+            Paint::LinearGradient { start, end, stops } => {
+                let (dx, dy) = (end.x - start.x, end.y - start.y);
+                let len2 = dx * dx + dy * dy;
+                let inv = if len2 < 1e-6 { 0.0 } else { 1.0 / len2 };
+                self.push_gradient(&verts, stops, 1.0, |pos| {
+                    let p = local(pos);
+                    [((p.x - start.x) * dx + (p.y - start.y) * dy) * inv, 0.0]
+                });
+            }
+            Paint::RadialGradient {
+                center,
+                radius,
+                stops,
+            } => {
+                let inv = 1.0 / radius.max(0.001);
+                self.push_gradient(&verts, stops, 2.0, |pos| {
+                    let p = local(pos);
+                    [(p.x - center.x) * inv, (p.y - center.y) * inv]
+                });
+            }
+            Paint::ConicGradient {
+                center,
+                start_angle,
+                stops,
+            } => {
+                let (sin, cos) = (start_angle.sin(), start_angle.cos());
+                self.push_gradient(&verts, stops, 3.0, |pos| {
+                    let p = local(pos);
+                    let (dx, dy) = (p.x - center.x, p.y - center.y);
+                    [dx * cos + dy * sin, dy * cos - dx * sin]
+                });
+            }
+        }
+    }
+
+    fn push_gradient(
+        &mut self,
+        verts: &[PathVertex],
+        stops: &[ColorStop],
+        mode: f32,
+        along: impl Fn([f32; 2]) -> [f32; 2],
+    ) {
+        // Few gradients take turns in most drawings.
+        let known = self
+            .gradients
+            .iter()
+            .rev()
+            .take(16)
+            .position(|g| g.as_slice() == stops);
+        let row = match known {
+            Some(back) => self.gradients.len() - 1 - back,
+            None => {
+                self.gradients.push(stops.to_vec());
+                self.gradients.len() - 1
+            }
+        };
+        let start = self.gradient_verts.len() as u32;
+        let alpha = self.state.global_alpha;
+        for v in verts.iter() {
+            let [x, y] = along(v.pos);
+            self.gradient_verts.push(PatternVertex {
+                pos: v.pos,
+                edge: v.edge,
+                pat_a: [x, y, mode, row as f32],
+                pat_b: [alpha, 0.0, 0.0, 0.0],
+                clip: v.clip,
+            });
+        }
+        let added = verts.len() as u32;
+        let blend = self.state.blend_mode;
+        let clip_id = self.state.clip_id;
+        match self.batches.last_mut() {
+            Some(DrawBatch::Gradient {
+                blend: prev_blend,
+                clip_id: prev_clip,
+                count,
+                ..
+            }) if *prev_blend == blend && *prev_clip == clip_id => *count += added,
+            _ => self.batches.push(DrawBatch::Gradient {
+                blend,
+                clip_id,
+                start,
+                count: added,
+            }),
         }
     }
 
@@ -890,16 +1003,16 @@ impl Canvas {
         tint: Color,
         corner_radius: f32,
     ) {
-        if dst.width <= 0.0 || dst.height <= 0.0 {
+        if !dst.is_finite() || dst.width <= 0.0 || dst.height <= 0.0 {
+            return;
+        }
+        if !self.state.transform.is_axis_aligned() {
+            self.draw_turned_image(image, dst, uv_rect, tint, corner_radius);
             return;
         }
         self.emit_rect_shadow(dst, corner_radius);
         let mapped = self.map_axis_rect(dst);
-        let scale = self.state.transform.approx_scale();
-        let r = (corner_radius * scale)
-            .max(0.0)
-            .min(mapped.width * 0.5)
-            .min(mapped.height * 0.5);
+        let r = self.map_radius(corner_radius, mapped);
         let start = self.image_quads.len() as u32;
         self.image_quads.push(ImageQuad {
             rect: [mapped.x, mapped.y, mapped.width, mapped.height],
@@ -937,10 +1050,51 @@ impl Canvas {
         }
     }
 
+    /// An image as triangles, for a transform that turns, mirrors or slants it.
+    fn draw_turned_image(
+        &mut self,
+        image: ImageId,
+        dst: Rect,
+        uv_rect: Rect,
+        tint: Color,
+        corner_radius: f32,
+    ) {
+        let Some(back) = self.state.transform.inverse() else {
+            return;
+        };
+        let mut path = Path::new();
+        path.round_rect(dst, corner_radius);
+        let subpaths = path.flatten(&self.state.transform, 0.35);
+        if self.state.shadow.is_enabled() {
+            self.emit_fill_path_shadow(&subpaths, FillRule::NonZero, self.state.shadow);
+        }
+        let mut verts: Vec<PathVertex> = Vec::new();
+        let clip = self.state.clip;
+        tessellate_fill(&subpaths, FillRule::NonZero, [0.0; 4], clip, &mut verts);
+        let alpha = tint.a * self.state.global_alpha;
+        let start = self.pattern_verts.len() as u32;
+        for v in verts.iter() {
+            let p = back.transform_point(Vec2::new(v.pos[0], v.pos[1]));
+            let u = uv_rect.x + (p.x - dst.x) / dst.width * uv_rect.width;
+            let v_ = uv_rect.y + (p.y - dst.y) / dst.height * uv_rect.height;
+            self.pattern_verts.push(PatternVertex {
+                pos: v.pos,
+                edge: v.edge,
+                pat_a: [u, v_, tint.r, tint.g],
+                pat_b: [alpha, IMAGE_CODE, tint.b, 0.0],
+                clip: v.clip,
+            });
+        }
+        self.record_pattern_batch(image, start);
+    }
+
     /// Draws a UTF-8 text label at `(x, y)` using the active `text_align`, `text_baseline`, and
     /// `font_id`.
+    ///
+    /// The transform moves and scales text, but the letters always stand upright: a rotation
+    /// changes the place of the text only.
     pub fn draw_text(&mut self, text: &str, x: f32, y: f32, size: f32, color: Color) {
-        if text.is_empty() {
+        if text.is_empty() || !all_finite(&[x, y, size]) {
             return;
         }
         let pt = self.state.transform.transform_point(Vec2::new(x, y));
@@ -967,6 +1121,9 @@ impl Canvas {
     }
 
     fn push_text_cmd(&mut self, text: &str, x: f32, y: f32, size: f32, color: Color) {
+        if !all_finite(&[x, y, size]) {
+            return;
+        }
         let start = self.text_cmds.len() as u32;
         self.text_cmds.push(TextCmd {
             text: text.to_string(),
@@ -1000,6 +1157,8 @@ impl Canvas {
 
     /// Draws a pre-computed `font::TextLayout` (e.g. wrapped multi-line paragraphs or UI text
     /// laid out directly via `font` / `text`) at `(x, y)` without re-running text layout.
+    ///
+    /// The transform moves the text; it neither scales nor rotates it.
     #[cfg(feature = "font")]
     pub fn draw_text_layout(&mut self, layout: &font::TextLayout, x: f32, y: f32, color: Color) {
         if layout.glyphs().is_empty() {
@@ -1021,6 +1180,9 @@ impl Canvas {
 
     #[cfg(feature = "font")]
     fn push_layout_cmd(&mut self, layout: &font::TextLayout, x: f32, y: f32, color: Color) {
+        if !all_finite(&[x, y]) {
+            return;
+        }
         let start = self.layouts.cmds.len() as u32;
         self.layouts.cmds.push(TextLayoutCmd {
             layout: layout.clone(),
@@ -1063,11 +1225,29 @@ impl Canvas {
         }
         match paint {
             Paint::Solid(_) => true,
-            Paint::LinearGradient { stops, .. }
-            | Paint::RadialGradient { stops, .. }
-            | Paint::ConicGradient { stops, .. } => stops.len() <= 2,
+            Paint::LinearGradient { start, end, stops } => {
+                // Uneven scaling turns the lines of equal color, unless they are level.
+                let level = start.x == end.x || start.y == end.y;
+                stops.len() <= 2 && (level || self.scales_evenly())
+            }
+            Paint::RadialGradient { stops, .. } | Paint::ConicGradient { stops, .. } => {
+                stops.len() <= 2 && self.scales_evenly()
+            }
             Paint::Pattern { .. } => false,
         }
+    }
+
+    fn scales_evenly(&self) -> bool {
+        let t = &self.state.transform;
+        (t.a - t.d).abs() <= 1e-4 * t.a.abs().max(t.d.abs())
+    }
+
+    /// The corner radius of a rectangle that became `mapped`.
+    fn map_radius(&self, radius: f32, mapped: Rect) -> f32 {
+        (radius * self.state.transform.approx_scale())
+            .max(0.0)
+            .min(mapped.width * 0.5)
+            .min(mapped.height * 0.5)
     }
 
     fn emit_rect_shadow(&mut self, rect: Rect, radius: f32) {
@@ -1085,17 +1265,12 @@ impl Canvas {
             self.draw_shadow(srect, radius, sh.blur, sh.color);
         } else {
             let mapped = self.map_axis_rect(srect);
-            let scale = self.state.transform.approx_scale();
-            let r = (radius * scale)
-                .max(0.0)
-                .min(mapped.width * 0.5)
-                .min(mapped.height * 0.5);
+            let r = self.map_radius(radius, mapped);
             self.push_sdf(mapped, [r, 0.0, 0.0, 0.0], &Paint::Solid(sh.color));
         }
     }
 
-    fn emit_fill_path_shadow(&mut self, subpaths: &[Subpath], rule: FillRule) {
-        let sh = self.state.shadow;
+    fn emit_fill_path_shadow(&mut self, subpaths: &[Subpath], rule: FillRule, sh: ShadowStyle) {
         let scale = self.state.transform.approx_scale();
         let ox = sh.offset.x * scale;
         let oy = sh.offset.y * scale;
@@ -1118,8 +1293,7 @@ impl Canvas {
             tessellate_fill(
                 &shifted,
                 rule,
-                &Paint::Solid(sh.color.mul_alpha(weight)),
-                self.state.global_alpha,
+                self.shadow_color(sh.color, weight),
                 self.state.clip,
                 &mut self.path_verts,
             );
@@ -1128,6 +1302,13 @@ impl Canvas {
         if added > 0 {
             self.record_path_batch(start, added);
         }
+    }
+
+    fn shadow_color(&self, color: Color, weight: f32) -> [f32; 4] {
+        color
+            .mul_alpha(weight)
+            .mul_alpha(self.state.global_alpha)
+            .to_array()
     }
 
     fn emit_stroke_path_shadow(&mut self, subpaths: &[Subpath], style: &StrokeStyle, scale: f32) {
@@ -1142,8 +1323,7 @@ impl Canvas {
                 &shifted,
                 style,
                 scale,
-                &Paint::Solid(sh.color),
-                self.state.global_alpha,
+                self.shadow_color(sh.color, 1.0),
                 self.state.clip,
                 &mut self.path_verts,
             );
@@ -1154,8 +1334,7 @@ impl Canvas {
                 &shifted,
                 &wide,
                 scale,
-                &Paint::Solid(sh.color.mul_alpha(0.4)),
-                self.state.global_alpha,
+                self.shadow_color(sh.color, 0.4),
                 self.state.clip,
                 &mut self.path_verts,
             );
@@ -1163,8 +1342,7 @@ impl Canvas {
                 &shifted,
                 style,
                 scale,
-                &Paint::Solid(sh.color.mul_alpha(0.65)),
-                self.state.global_alpha,
+                self.shadow_color(sh.color, 0.65),
                 self.state.clip,
                 &mut self.path_verts,
             );
@@ -1175,92 +1353,12 @@ impl Canvas {
         }
     }
 
-    fn fill_conic_circle_fan(&mut self, cx: f32, cy: f32, r: f32, paint: &Paint) {
-        let mapped_paint = self.transform_paint(paint);
-        let center = self.state.transform.transform_point(Vec2::new(cx, cy));
-        let clip = [
-            self.state.clip.x,
-            self.state.clip.y,
-            self.state.clip.right(),
-            self.state.clip.bottom(),
-        ];
-        let steps = 96usize;
-        let start = self.path_verts.len() as u32;
-        for i in 0..steps {
-            let a0 = ((i as f32) / (steps as f32)) * std::f32::consts::TAU;
-            let a1 = (((i + 1) as f32) / (steps as f32)) * std::f32::consts::TAU;
-            let am = (a0 + a1) * 0.5;
-            let p0 = self
-                .state
-                .transform
-                .transform_point(Vec2::new(cx + a0.cos() * r, cy + a0.sin() * r));
-            let p1 = self
-                .state
-                .transform
-                .transform_point(Vec2::new(cx + a1.cos() * r, cy + a1.sin() * r));
-            let pm = self
-                .state
-                .transform
-                .transform_point(Vec2::new(cx + am.cos() * r, cy + am.sin() * r));
-            let cm = mapped_paint
-                .sample_at(pm, self.state.global_alpha)
-                .to_array();
-            let c0 = mapped_paint
-                .sample_at(p0, self.state.global_alpha)
-                .to_array();
-            let c1 = mapped_paint
-                .sample_at(p1, self.state.global_alpha)
-                .to_array();
-            self.path_verts.push(PathVertex {
-                pos: [center.x, center.y],
-                edge: [0.0, 0.0],
-                color: cm,
-                clip,
-            });
-            self.path_verts.push(PathVertex {
-                pos: [p0.x, p0.y],
-                edge: [0.0, 0.0],
-                color: c0,
-                clip,
-            });
-            self.path_verts.push(PathVertex {
-                pos: [p1.x, p1.y],
-                edge: [0.0, 0.0],
-                color: c1,
-                clip,
-            });
-        }
-        let added = (self.path_verts.len() as u32) - start;
-        if added > 0 {
-            self.record_path_batch(start, added);
-        }
-    }
-
-    fn push_pattern_verts(
-        &mut self,
-        verts: &[PathVertex],
-        image: ImageId,
-        repeat: RepeatMode,
-        offset: Vec2,
-        scale: Vec2,
-    ) {
-        if verts.is_empty() {
+    /// Records what was added to `pattern_verts` since `start`.
+    fn record_pattern_batch(&mut self, image: ImageId, start: u32) {
+        let added = (self.pattern_verts.len() as u32) - start;
+        if added == 0 {
             return;
         }
-        let start = self.pattern_verts.len() as u32;
-        let inv_sx = 1.0 / scale.x.max(1e-4);
-        let inv_sy = 1.0 / scale.y.max(1e-4);
-        let rcode = repeat.shader_code();
-        for v in verts.iter() {
-            self.pattern_verts.push(PatternVertex {
-                pos: v.pos,
-                edge: v.edge,
-                pat_a: [offset.x, offset.y, inv_sx, inv_sy],
-                pat_b: [v.color[3], rcode, 0.0, 0.0],
-                clip: v.clip,
-            });
-        }
-        let added = (self.pattern_verts.len() as u32) - start;
         let blend = self.state.blend_mode;
         let clip_id = self.state.clip_id;
         match self.batches.last_mut() {
@@ -1302,6 +1400,7 @@ impl Canvas {
         )
     }
 
+    /// The paint of an SDF shape in screen coordinates.
     fn transform_paint(&self, paint: &Paint) -> Paint {
         match paint {
             Paint::Solid(c) => Paint::Solid(*c),
@@ -1331,34 +1430,26 @@ impl Canvas {
                     stops: stops.clone(),
                 }
             }
-            Paint::Pattern {
-                image,
-                repeat,
-                offset,
-                scale,
-            } => {
-                let s = self.state.transform.approx_scale();
-                Paint::Pattern {
-                    image: *image,
-                    repeat: *repeat,
-                    offset: self.state.transform.transform_point(*offset),
-                    scale: Vec2::new(scale.x * s, scale.y * s),
-                }
-            }
+            // Never drawn with the SDF shader.
+            Paint::Pattern { .. } => Paint::Solid(Color::WHITE),
         }
     }
 
     fn push_sdf(&mut self, rect: Rect, params: [f32; 4], paint: &Paint) {
-        let mapped_paint = self.transform_paint(paint);
-        let (c0, c1, grad_mode, p0, p1) = mapped_paint.to_sdf_params(self.state.global_alpha);
+        if !rect.is_finite() || !all_finite(&params) {
+            return;
+        }
+        let g = self
+            .transform_paint(paint)
+            .to_sdf_params(self.state.global_alpha);
         let start = self.sdf_quads.len() as u32;
         self.sdf_quads.push(SdfQuad {
             rect: [rect.x, rect.y, rect.width, rect.height],
             params,
-            color0: c0.to_array(),
-            color1: c1.to_array(),
-            grad_a: [grad_mode, p0.x, p0.y, p1.x],
-            grad_b: [p1.y, 0.0, 0.0, 0.0],
+            color0: g.color0.to_array(),
+            color1: g.color1.to_array(),
+            grad_a: [g.grad_mode, g.p0.x, g.p0.y, g.p1.x],
+            grad_b: [g.p1.y, g.offset, g.inv_span, 0.0],
             clip: [
                 self.state.clip.x,
                 self.state.clip.y,
@@ -1402,6 +1493,33 @@ impl Canvas {
             }),
         }
     }
+}
+
+fn bounds_of(subpaths: &[Subpath]) -> Option<Rect> {
+    let mut low = Vec2::new(f32::INFINITY, f32::INFINITY);
+    let mut high = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for sp in subpaths.iter() {
+        for p in sp.points.iter() {
+            low = Vec2::new(low.x.min(p.x), low.y.min(p.y));
+            high = Vec2::new(high.x.max(p.x), high.y.max(p.y));
+        }
+    }
+    if low.x > high.x {
+        return None;
+    }
+    Some(Rect::new(low.x, low.y, high.x - low.x, high.y - low.y))
+}
+
+/// Whether the outline is one rectangle with level sides.
+fn is_axis_rect(subpaths: &[Subpath]) -> bool {
+    let [sp] = subpaths else {
+        return false;
+    };
+    let &[a, b, c, d] = sp.points.as_slice() else {
+        return false;
+    };
+    (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
+        || (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y)
 }
 
 fn offset_subpaths(subpaths: &[Subpath], dx: f32, dy: f32) -> Vec<Subpath> {
