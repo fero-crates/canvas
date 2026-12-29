@@ -120,8 +120,8 @@ impl WebFontRasterizer {
             return empty;
         };
 
-        let box_w = ((sz * 1.9).ceil() as u32).clamp(16, 128);
-        let box_h = ((sz * 1.8).ceil() as u32).clamp(16, 128);
+        let box_w = ((sz * 1.9).ceil() as u32).clamp(16, 4096);
+        let box_h = ((sz * 1.8).ceil() as u32).clamp(16, 4096);
         let cur_w = st.canvas.get("width").int().max(0) as u32;
         let cur_h = st.canvas.get("height").int().max(0) as u32;
         if cur_w < box_w {
