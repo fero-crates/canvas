@@ -1470,11 +1470,13 @@ impl TextLayer {
 // ---------------------------------------------------------------------------
 
 struct GpuImage {
-    _texture: Texture,
+    texture: Texture,
     _view: TextureView,
     _info_buf: Buffer,
     bind_group: BindGroup,
     pattern_bg: BindGroup,
+    width: u32,
+    height: u32,
 }
 
 /// The colors of the gradients of one frame.
@@ -2149,6 +2151,27 @@ impl CanvasRenderer {
                 Extent3d::d2(w, h),
             )
             .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
+        self.register_gpu_texture(device, queue, tex, w, h)
+    }
+
+    /// Registers an existing GPU `gpu::Texture` directly without CPU pixel upload, enabling
+    /// zero-readback GPU compute video/shader pipelines.
+    ///
+    /// The texture must have `TextureUsages::TEXTURE_BINDING` enabled and dimensions `width x
+    /// height`.
+    pub fn register_gpu_texture(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        tex: Texture,
+        w: u32,
+        h: u32,
+    ) -> CanvasResult<ImageId> {
+        if w == 0 || h == 0 {
+            return Err(CanvasError::InvalidParameter(
+                "cannot register a zero-sized GPU texture".to_string(),
+            ));
+        }
         let view = tex
             .create_view(&TextureViewDescriptor::default())
             .map_err(|e| CanvasError::Gpu(format!("{}", e)))?;
@@ -2216,14 +2239,89 @@ impl CanvasRenderer {
         self.images.insert(
             id,
             GpuImage {
-                _texture: tex,
+                texture: tex,
                 _view: view,
                 _info_buf: info_buf,
                 bind_group,
                 pattern_bg,
+                width: w,
+                height: h,
             },
         );
         Ok(ImageId(id))
+    }
+
+    /// Returns a reference to the underlying `gpu::Texture` for a registered [`ImageId`],
+    /// allowing external GPU compute passes to update it in VRAM without CPU readback.
+    pub fn image_texture(&self, id: ImageId) -> Option<&Texture> {
+        self.images.get(&id.0).map(|entry| &entry.texture)
+    }
+
+    /// Updates an existing registered GPU image texture in place without reallocating
+    /// GPU textures or bind groups (ideal for live video frames, webcam feeds, and dynamic
+    /// sprites).
+    ///
+    /// Returns an error if `id` is not registered or if `img` dimensions differ from the
+    /// originally registered texture size.
+    pub fn update_image(
+        &mut self,
+        queue: &Queue,
+        id: ImageId,
+        img: &image::Image,
+    ) -> CanvasResult<()> {
+        let rgba = img.to_rgba8();
+        self.update_image_rgba(queue, id, rgba.width(), rgba.height(), rgba.as_bytes())
+    }
+
+    /// Updates an existing registered GPU image texture in place from raw packed RGBA8 bytes.
+    pub fn update_image_rgba(
+        &mut self,
+        queue: &Queue,
+        id: ImageId,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> CanvasResult<()> {
+        let entry = self.images.get(&id.0).ok_or_else(|| {
+            CanvasError::InvalidParameter(format!("image id {} is not registered", id.0))
+        })?;
+        if entry.width != width || entry.height != height {
+            return Err(CanvasError::InvalidParameter(
+                format!(
+                "update_image dimensions {}x{} do not match registered {}x{}",
+                width, height, entry.width, entry.height
+            ),
+            ));
+        }
+        let expected = (width as usize) * (height as usize) * 4;
+        if rgba.len() != expected {
+            return Err(CanvasError::InvalidParameter(
+                format!(
+                "RGBA byte length {} does not match {}x{} (expected {})",
+                rgba.len(),
+                width,
+                height,
+                expected
+            ),
+            ));
+        }
+        queue
+            .write_texture(
+                TexelCopyTextureInfo {
+                    texture: &entry.texture,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                rgba,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                Extent3d::d2(width, height),
+            )
+            .map_err(|e| CanvasError::Gpu(format!("{}", e)))
     }
 
     /// Removes a previously registered GPU image texture.

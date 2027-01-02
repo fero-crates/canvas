@@ -637,6 +637,57 @@ impl SoftwareRenderer {
         Ok(ImageId(id))
     }
 
+    /// Replaces the pixels of a previously registered image in place (ideal for live video
+    /// frames and dynamic textures).
+    ///
+    /// Returns an error if `id` is not registered or if `img` dimensions differ from the
+    /// originally registered image size (matching [`crate::CanvasRenderer::update_image`]).
+    pub fn update_image(&mut self, id: ImageId, img: &Image) -> CanvasResult<()> {
+        if img.width() == 0 || img.height() == 0 {
+            return Err(CanvasError::InvalidParameter(
+                "cannot update with an empty image".to_string(),
+            ));
+        }
+        let rgba = img.to_rgba8();
+        self.update_image_rgba(id, rgba.width(), rgba.height(), rgba.as_bytes())
+    }
+
+    /// Replaces the pixels of a previously registered image in place from raw RGBA8 bytes.
+    ///
+    /// Returns an error if `id` is not registered or if `(width, height)` differs from the
+    /// originally registered image size (matching [`crate::CanvasRenderer::update_image_rgba`]).
+    pub fn update_image_rgba(
+        &mut self,
+        id: ImageId,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> CanvasResult<()> {
+        if width == 0 || height == 0 {
+            return Err(CanvasError::InvalidParameter(
+                "cannot update with an empty image".to_string(),
+            ));
+        }
+        let slot = self.images.get_mut(&id.0).ok_or_else(|| {
+            CanvasError::InvalidParameter(format!("image id {} is not registered", id.0))
+        })?;
+        if slot.width() != width || slot.height() != height {
+            return Err(CanvasError::InvalidParameter(
+                format!(
+                "update_image dimensions {}x{} do not match registered {}x{}",
+                width,
+                height,
+                slot.width(),
+                slot.height()
+            ),
+            ));
+        }
+        let img = Image::from_raw(width, height, image::ColorType::Rgba8, rgba.to_vec())
+            .map_err(|e| CanvasError::InvalidParameter(format!("{}", e)))?;
+        *slot = img;
+        Ok(())
+    }
+
     /// Removes a previously registered image.
     pub fn unregister_image(&mut self, id: ImageId) {
         self.images.remove(&id.0);
